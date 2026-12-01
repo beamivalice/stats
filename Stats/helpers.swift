@@ -365,14 +365,18 @@ extension AppDelegate {
     }
     
     // Opt-in (launch with --perf-hooks): lets a profiling script open or close a module popup with
-    // `eu.exelban.Stats.perf.togglePopup` (object: module name), the same way the keyboard shortcut does.
+    // `eu.exelban.Stats.perf.togglePopup` (object: "CPU" toggles, "CPU=1" opens, "CPU=0" closes), the same way
+    // the keyboard shortcut does.
     private func installPerfHooks() {
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("eu.exelban.Stats.perf.togglePopup"), object: nil, queue: .main
         ) { notification in
-            guard let name = notification.object as? String,
-                  let module = modules.first(where: { $0.enabled && $0.name.lowercased() == name.lowercased() }),
-                  let widget = module.menuBar.widgets.first(where: { $0.isActive }),
+            guard let object = notification.object as? String else { return }
+            let parts = object.split(separator: "=", maxSplits: 1).map(String.init)
+            let name = parts[0]
+            guard let module = modules.first(where: { $0.enabled && $0.name.lowercased() == name.lowercased() }) else { return }
+            if parts.count == 2, module.isPopupVisible == (parts[1] == "1") { return }
+            guard let widget = module.menuBar.widgets.first(where: { $0.isActive }),
                   let window = widget.item.window else { return }
             NotificationCenter.default.post(name: .togglePopup, object: nil, userInfo: [
                 "module": module.name,
@@ -380,6 +384,20 @@ extension AppDelegate {
                 "origin": window.frame.origin,
                 "center": window.frame.width/2
             ])
+        }
+        // `eu.exelban.Stats.perf.dumpProcesses` (object: output path under /tmp) writes what the CPU/RAM popups
+        // would list, so a script can compare it with `top`.
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("eu.exelban.Stats.perf.dumpProcesses"), object: nil, queue: nil
+        ) { notification in
+            guard let path = notification.object as? String,
+                  (path as NSString).standardizingPath.hasPrefix("/private/tmp/") || path.hasPrefix("/tmp/") else { return }
+            DispatchQueue.global(qos: .utility).async {
+                let samples = ProcessSampler.shared.sample()
+                let cpu = samples.sorted { $0.cpu > $1.cpu }.prefix(10).map { "cpu \($0.pid) \($0.command) \($0.cpu)" }
+                let mem = samples.sorted { $0.memory > $1.memory }.prefix(10).map { "mem \($0.pid) \($0.command) \($0.memory / 1048576)M" }
+                try? (cpu + mem).joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
+            }
         }
     }
 

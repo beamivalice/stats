@@ -9,7 +9,7 @@ MODULES=(${MODULES[@]})
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cputime() { # seconds of CPU used by the given pids (0 when none)
   [ $# -eq 0 ] && { echo 0; return; }
-  ps -o time= -p "$@" 2>/dev/null | awk -F'[:.]' '{t+=$1*60+$2+$3/100} END{printf "%.2f", t+0}'
+  { ps -o time= -p "$@" 2>/dev/null || true; } | awk -F'[:.]' '{t+=$1*60+$2+$3/100} END{printf "%.2f", t+0}'
 }
 [ -x "$DIR/cpumeter" ] || cc -O2 -o "$DIR/cpumeter" "$DIR/cpumeter.c"
 [ -x "$DIR/postnote" ] || cc -O2 -framework CoreFoundation -o "$DIR/postnote" "$DIR/postnote.c"
@@ -23,7 +23,7 @@ PID=$(pgrep -nx Stats)
 echo "pid $PID  app $APP"
 printf "%-8s " idle; "$DIR/cpumeter" "$PID" "$SECS"
 for m in "${MODULES[@]}"; do
-  "$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$m"
+  "$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$m=1"
   sleep 4
   # a streaming `top` is setuid root and only charged to Stats when it exits, so read its CPU time through ps
   LIVE=$(pgrep -P "$PID" -x top || true)
@@ -31,7 +31,7 @@ for m in "${MODULES[@]}"; do
   printf "%-8s " "$m"; "$DIR/cpumeter" "$PID" "$SECS" | tr -d '\n'
   T1=$(cputime $LIVE)
   awk -v a="$T0" -v b="$T1" -v s="$SECS" 'BEGIN{printf " live_top_ms/s=%.2f\n", (b-a)*1000/s}' 
-  "$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$m"
+  "$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$m=0"
   sleep 4
 done
 printf "%-8s " idle2; "$DIR/cpumeter" "$PID" "$SECS"

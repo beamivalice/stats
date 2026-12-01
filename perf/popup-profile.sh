@@ -4,9 +4,9 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"; M="$1"; S="${2:-8}"
 PID=$(pgrep -nx Stats); OUT="${TMPDIR:-/tmp}/stats-profile-$M.txt"
-"$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$M"; sleep 3
+"$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$M=1"; sleep 3
 sample "$PID" "$S" -file "$OUT" >/dev/null 2>&1
-"$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$M"
+"$DIR/postnote" eu.exelban.Stats.perf.togglePopup "$M=0"
 python3 - "$OUT" <<'PY'
 import re,sys,collections
 c=collections.Counter()
