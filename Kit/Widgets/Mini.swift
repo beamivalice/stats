@@ -10,6 +10,7 @@
 //
 
 import Cocoa
+import CoreText
 
 public class Mini: WidgetWrapper {
     private static let labelFont = NSFont.systemFont(ofSize: 7, weight: .light)
@@ -139,21 +140,15 @@ public class Mini: WidgetWrapper {
         
         let valueSize: CGFloat = self.labelState ? 12 : 14
         var origin: CGPoint = CGPoint(x: Constants.Widget.margin.x, y: (Constants.Widget.height-valueSize)/2)
-        let alignedStyle = Self.paragraphStyle(for: self.alignmentState)
-        let valueStyle = self.labelState ? alignedStyle : Self.centerStyle
-        
-        if self.labelState {
-            let stringAttributes: [NSAttributedString.Key: Any] = [
-                .font: Self.labelFont,
-                .foregroundColor: self.isDarkMode ? NSColor.white : NSColor.textColor,
-                .paragraphStyle: alignedStyle
-            ]
-            let rect = CGRect(x: origin.x, y: 12, width: self.width - (Constants.Widget.margin.x*2), height: 7)
-            let str = NSAttributedString(string: label, attributes: stringAttributes)
-            str.draw(with: rect)
-            
-            origin.y = 1
-        }
+        let alignedFlush: CGFloat = {
+            switch self.alignmentState {
+            case "center": return 0.5
+            case "right": return 1.0
+            default: return 0.0
+            }
+        }()
+        let valueFlush: CGFloat = self.labelState ? alignedFlush : 0.5
+        let textWidth = Double(self.width - (Constants.Widget.margin.x*2))
         
         var color: NSColor = .controlAccentColor
         switch colorState {
@@ -164,14 +159,45 @@ public class Mini: WidgetWrapper {
         default: color = colorState.additional as? NSColor ?? .controlAccentColor
         }
         
-        let stringAttributes: [NSAttributedString.Key: Any] = [
-            .font: self.labelState ? Self.valueFontSmall : Self.valueFontLarge,
-            .foregroundColor: color,
-            .paragraphStyle: valueStyle
-        ]
-        let rect = CGRect(x: origin.x, y: origin.y, width: self.width - (Constants.Widget.margin.x*2), height: valueSize+1)
-        let str = NSAttributedString(string: "\(Self.renderedPercent(value))\(suffix)", attributes: stringAttributes)
-        str.draw(with: rect)
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.textMatrix = .identity
+            if self.labelState {
+                let labelColor = self.isDarkMode ? NSColor.white : NSColor.textColor
+                let labelLine = CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: [
+                    .font: Self.labelFont,
+                    .foregroundColor: labelColor
+                ]))
+                ctx.textPosition = CGPoint(x: origin.x + CGFloat(CTLineGetPenOffsetForFlush(labelLine, alignedFlush, textWidth)), y: 12)
+                CTLineDraw(labelLine, ctx)
+                origin.y = 1
+            }
+            let valueLine = CTLineCreateWithAttributedString(NSAttributedString(string: "\(Self.renderedPercent(value))\(suffix)", attributes: [
+                .font: self.labelState ? Self.valueFontSmall : Self.valueFontLarge,
+                .foregroundColor: color
+            ]))
+            ctx.textPosition = CGPoint(x: origin.x + CGFloat(CTLineGetPenOffsetForFlush(valueLine, valueFlush, textWidth)), y: origin.y)
+            CTLineDraw(valueLine, ctx)
+            ctx.restoreGState()
+        } else {
+            let alignedStyle = Self.paragraphStyle(for: self.alignmentState)
+            let valueStyle = self.labelState ? alignedStyle : Self.centerStyle
+            if self.labelState {
+                let rect = CGRect(x: origin.x, y: 12, width: self.width - (Constants.Widget.margin.x*2), height: 7)
+                NSAttributedString(string: label, attributes: [
+                    .font: Self.labelFont,
+                    .foregroundColor: self.isDarkMode ? NSColor.white : NSColor.textColor,
+                    .paragraphStyle: alignedStyle
+                ]).draw(with: rect)
+                origin.y = 1
+            }
+            let rect = CGRect(x: origin.x, y: origin.y, width: self.width - (Constants.Widget.margin.x*2), height: valueSize+1)
+            NSAttributedString(string: "\(Self.renderedPercent(value))\(suffix)", attributes: [
+                .font: self.labelState ? Self.valueFontSmall : Self.valueFontLarge,
+                .foregroundColor: color,
+                .paragraphStyle: valueStyle
+            ]).draw(with: rect)
+        }
         
         self.setWidth(self.width)
     }

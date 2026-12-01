@@ -10,6 +10,7 @@
 //
 
 import Cocoa
+import CoreText
 
 public class SpeedWidget: WidgetWrapper {
     private static let oneRowValueFont = NSFont.systemFont(ofSize: 11, weight: .regular)
@@ -377,39 +378,65 @@ public class SpeedWidget: WidgetWrapper {
         if self.valueState {
             var rowWidth: CGFloat = self.unitsState ? 48 : 30
             let rowHeight: CGFloat = self.frame.height / 2
-            let style = Self.paragraphStyle(for: self.valueAlignmentState)
+            let flush: CGFloat = {
+                switch self.valueAlignmentState {
+                case "center": return 0.5
+                case "right": return 1.0
+                default: return 0.0
+                }
+            }()
             
-            let inputStringAttributes: [NSAttributedString.Key: Any] = [
-                .font: Self.twoRowsValueFont,
-                .foregroundColor: self.inputColor(self.valueColorState, value: inputVal),
-                .paragraphStyle: style
-            ]
-            let outputStringAttributes: [NSAttributedString.Key: Any] = [
-                .font: Self.twoRowsValueFont,
-                .foregroundColor: self.outputColor(self.valueColorState, value: outputVal),
-                .paragraphStyle: style
-            ]
+            let inputText = Units(bytes: inputVal).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !self.unitsState)
+            let outputText = Units(bytes: outputVal).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !self.unitsState)
+            let inputColor = self.inputColor(self.valueColorState, value: inputVal)
+            let outputColor = self.outputColor(self.valueColorState, value: outputVal)
             
             let inputY: CGFloat = self.displayValueState == "io" ? rowHeight + 1 : 1
             let outputY: CGFloat = self.displayValueState == "io" ? 1 : rowHeight + 1
             
-            let input = NSAttributedString(
-                string: Units(bytes: inputVal).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !self.unitsState),
-                attributes: inputStringAttributes
-            )
-            let output = NSAttributedString(
-                string: Units(bytes: outputVal).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !self.unitsState),
-                attributes: outputStringAttributes
-            )
-            if speedUnit != NetworkSpeedUnitAuto {
-                rowWidth = max(rowWidth, max(input.size().width, output.size().width).rounded(.up) + (Constants.Widget.margin.x*2))
+            if let ctx = NSGraphicsContext.current?.cgContext {
+                let inputLine = CTLineCreateWithAttributedString(NSAttributedString(string: inputText, attributes: [
+                    .font: Self.twoRowsValueFont,
+                    .foregroundColor: inputColor
+                ]))
+                let outputLine = CTLineCreateWithAttributedString(NSAttributedString(string: outputText, attributes: [
+                    .font: Self.twoRowsValueFont,
+                    .foregroundColor: outputColor
+                ]))
+                if speedUnit != NetworkSpeedUnitAuto {
+                    let maxW = max(CGFloat(CTLineGetTypographicBounds(inputLine, nil, nil, nil)),
+                                   CGFloat(CTLineGetTypographicBounds(outputLine, nil, nil, nil)))
+                    rowWidth = max(rowWidth, maxW.rounded(.up) + (Constants.Widget.margin.x*2))
+                }
+                let textWidth = Double(rowWidth - (Constants.Widget.margin.x*2))
+                let textX = Constants.Widget.margin.x + x
+                ctx.saveGState()
+                ctx.textMatrix = .identity
+                ctx.textPosition = CGPoint(x: textX + CGFloat(CTLineGetPenOffsetForFlush(inputLine, flush, textWidth)), y: inputY)
+                CTLineDraw(inputLine, ctx)
+                ctx.textPosition = CGPoint(x: textX + CGFloat(CTLineGetPenOffsetForFlush(outputLine, flush, textWidth)), y: outputY)
+                CTLineDraw(outputLine, ctx)
+                ctx.restoreGState()
+            } else {
+                let style = Self.paragraphStyle(for: self.valueAlignmentState)
+                let input = NSAttributedString(string: inputText, attributes: [
+                    .font: Self.twoRowsValueFont,
+                    .foregroundColor: inputColor,
+                    .paragraphStyle: style
+                ])
+                let output = NSAttributedString(string: outputText, attributes: [
+                    .font: Self.twoRowsValueFont,
+                    .foregroundColor: outputColor,
+                    .paragraphStyle: style
+                ])
+                if speedUnit != NetworkSpeedUnitAuto {
+                    rowWidth = max(rowWidth, max(input.size().width, output.size().width).rounded(.up) + (Constants.Widget.margin.x*2))
+                }
+                var rect = CGRect(x: Constants.Widget.margin.x + x, y: inputY, width: rowWidth - (Constants.Widget.margin.x*2), height: rowHeight)
+                input.draw(with: rect)
+                rect = CGRect(x: Constants.Widget.margin.x + x, y: outputY, width: rowWidth - (Constants.Widget.margin.x*2), height: rowHeight)
+                output.draw(with: rect)
             }
-            
-            var rect = CGRect(x: Constants.Widget.margin.x + x, y: inputY, width: rowWidth - (Constants.Widget.margin.x*2), height: rowHeight)
-            input.draw(with: rect)
-            
-            rect = CGRect(x: Constants.Widget.margin.x + x, y: outputY, width: rowWidth - (Constants.Widget.margin.x*2), height: rowHeight)
-            output.draw(with: rect)
             
             width += rowWidth
         }
