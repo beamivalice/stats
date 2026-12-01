@@ -110,17 +110,39 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     
     private let virtualInterfacePrefixes = ["utun", "ipsec", "ppp", "tun", "tap", "gif", "stf", "wg"]
     
+    // The primary interface is a configd round trip; it is cached briefly and dropped on reachability changes
+    // because `interfaceID` falls back to it on every access when no interface is pinned in settings.
+    private let primaryInterfaceLock = NSLock()
+    private var primaryInterfaceCache: (name: String, at: TimeInterval)?
     private var primaryInterface: String {
         get {
-            guard let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString), let name = global["PrimaryInterface"] as? String else {
-                return ""
+            let now = ProcessInfo.processInfo.systemUptime
+            self.primaryInterfaceLock.lock()
+            defer { self.primaryInterfaceLock.unlock() }
+            if let cache = self.primaryInterfaceCache, now - cache.at < 5 {
+                return cache.name
             }
-            if self.isVirtualInterface(name), let physical = self.physicalInterface() {
-                return physical
+            var name = ""
+            if let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString), let primary = global["PrimaryInterface"] as? String {
+                name = primary
+                if self.isVirtualInterface(primary), let physical = self.physicalInterface() {
+                    name = physical
+                }
             }
+            self.primaryInterfaceCache = (name, now)
             return name
         }
     }
+    
+    private func invalidatePrimaryInterface() {
+        self.primaryInterfaceLock.lock()
+        self.primaryInterfaceCache = nil
+        self.primaryInterfaceLock.unlock()
+    }
+    
+    // Link rate (a CoreWLAN XPC call for Wi-Fi, an SCNetwork scan for Ethernet) only feeds the spike filter and the
+    // details view, so it is refreshed every 10 seconds instead of once per address entry per tick.
+    private var transmitRateCache: (interface: String, rate: Double?, at: TimeInterval)?
     
     private var interfaceID: String {
         get { Store.shared.string(key: "Network_interface", defaultValue: self.primaryInterface) }
@@ -208,6 +230,9 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     private var locationManager: CLLocationManager?
     
     private var lastDetailsReadTS: Date = .distantPast
+    // interface details (name, MAC, DNS) cost ~25 ms of SystemConfiguration work; they are re-read on every
+    // reachability change and interface switch, so the periodic refresh only needs to catch slow drift
+    private static let detailsInterval: TimeInterval = 60
     
     private let detailsQueue = DispatchQueue(label: "eu.exelban.NetworkDetailsReader")
     private var _detailsInProgress: Bool = false
@@ -219,6 +244,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     public override func setup() {
         self.reachability.reachable = { [weak self] in
             guard let self else { return }
+            self.invalidatePrimaryInterface()
             if self.active {
                 self.getPublicIP()
                 self.getDetails()
@@ -227,6 +253,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         }
         self.reachability.unreachable = { [weak self] in
             guard let self else { return }
+            self.invalidatePrimaryInterface()
             if self.active {
                 self.resetWiFiDetails()
                 let usage = self.variablesQueue.sync {
@@ -310,9 +337,9 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         
         let current: Bandwidth?
         if reader == "interface" {
-            current = self.readInterfaceBandwidth()
+            current = self.readInterfaceBandwidth(interfaceID)
         } else {
-            self.readInterfaceStatus()
+            self.readInterfaceStatus(interfaceID)
             current = self.readProcessBandwidth()
         }
         
@@ -348,7 +375,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         self.callback(usage)
     }
     
-    private func readInterfaceBandwidth() -> Bandwidth? {
+    private func readInterfaceBandwidth(_ interfaceID: String) -> Bandwidth? {
         var interfaceAddresses: UnsafeMutablePointer<ifaddrs>? = nil
         guard getifaddrs(&interfaceAddresses) == 0 else {
             return nil
@@ -359,17 +386,17 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             defer { pointer = pointer?.pointee.ifa_next }
             guard let pointer = pointer else { break }
             
-            if String(cString: pointer.pointee.ifa_name) != self.interfaceID {
+            if String(cString: pointer.pointee.ifa_name) != interfaceID {
                 continue
             }
             self.updateInterfaceInfo(pointer)
         }
         freeifaddrs(interfaceAddresses)
         
-        return self.getBytesInfo()
+        return self.getBytesInfo(interfaceID)
     }
     
-    private func readInterfaceStatus() {
+    private func readInterfaceStatus(_ interfaceID: String) {
         var interfaceAddresses: UnsafeMutablePointer<ifaddrs>? = nil
         guard getifaddrs(&interfaceAddresses) == 0 else { return }
         
@@ -378,7 +405,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             defer { pointer = pointer?.pointee.ifa_next }
             guard let pointer = pointer else { break }
             
-            if String(cString: pointer.pointee.ifa_name) != self.interfaceID {
+            if String(cString: pointer.pointee.ifa_name) != interfaceID {
                 continue
             }
             self.updateInterfaceInfo(pointer)
@@ -390,9 +417,13 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         let interfaceID = String(cString: pointer.pointee.ifa_name)
         let status = (pointer.pointee.ifa_flags & UInt32(IFF_UP)) != 0
         var transmitRate: Double? = nil
+        let now = ProcessInfo.processInfo.systemUptime
         
-        if let wifiInterface = CWWiFiClient.shared().interface(withName: interfaceID) {
+        if let cache = self.transmitRateCache, cache.interface == interfaceID, now - cache.at < 10 {
+            transmitRate = cache.rate
+        } else if let wifiInterface = CWWiFiClient.shared().interface(withName: interfaceID) {
             transmitRate = wifiInterface.transmitRate()
+            self.transmitRateCache = (interfaceID, transmitRate, now)
         } else if let address = pointer.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_LINK) {
             transmitRate = 0
             if let raw = pointer.pointee.ifa_data {
@@ -406,6 +437,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             if transmitRate == 0 {
                 transmitRate = self.readEthernetTransmitRate(interfaceID) ?? 0
             }
+            self.transmitRateCache = (interfaceID, transmitRate, now)
         }
         
         self.variablesQueue.sync {
@@ -441,15 +473,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     }
     
     private func readProcessBandwidth() -> Bandwidth? {
-        guard let output = process(
-            path: "/usr/bin/nettop",
-            arguments: ["-P", "-L", "1", "-n", "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"],
-            environment: [
-                "NSUnbufferedIO": "YES",
-                "LC_ALL": "en_US.UTF-8"
-            ],
-            timeout: 5
-        ) else { return nil }
+        guard let output = Nettop.shared.snapshot(maxAge: 0)?.output else { return nil }
         
         var totalUpload: Int64 = 0
         var totalDownload: Int64 = 0
@@ -475,7 +499,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     
     private func requestDetails() {
         guard !self.interfaceID.isEmpty, !self.detailsInProgress else { return }
-        if Date().timeIntervalSince(self.lastDetailsReadTS) < 15 { return }
+        if Date().timeIntervalSince(self.lastDetailsReadTS) < Self.detailsInterval { return }
         
         self.detailsInProgress = true
         self.detailsQueue.async { [weak self] in
@@ -489,7 +513,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         guard !self.interfaceID.isEmpty else { return }
         
         let now = Date()
-        if now.timeIntervalSince(self.lastDetailsReadTS) < 15 { return }
+        if now.timeIntervalSince(self.lastDetailsReadTS) < Self.detailsInterval { return }
         
         let interfaceID = self.interfaceID
         var found = false
@@ -708,8 +732,8 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         }
     }
     
-    private func getBytesInfo() -> Bandwidth? {
-        let index = if_nametoindex(self.interfaceID)
+    private func getBytesInfo(_ interfaceID: String) -> Bandwidth? {
+        let index = if_nametoindex(interfaceID)
         guard index != 0 else { return nil }
         
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(index)]
@@ -845,10 +869,43 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     }
 }
 
+// One nettop run serves both the usage reader (process mode) and the popup's process list, which used to
+// spawn a second identical nettop every tick while the popup was open.
+internal final class Nettop {
+    static let shared = Nettop()
+    private let lock = NSLock()
+    private var last: (output: String, uptime: TimeInterval)?
+    
+    func snapshot(maxAge: TimeInterval) -> (output: String, uptime: TimeInterval)? {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        if let last = self.last, ProcessInfo.processInfo.systemUptime - last.uptime <= maxAge {
+            return last
+        }
+        guard let output = process(
+            path: "/usr/bin/nettop",
+            arguments: ["-P", "-L", "1", "-n", "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"],
+            environment: [
+                "NSUnbufferedIO": "YES",
+                "LC_ALL": "en_US.UTF-8"
+            ],
+            timeout: 5
+        ) else {
+            self.last = nil
+            return nil
+        }
+        let snapshot = (output: output, uptime: ProcessInfo.processInfo.systemUptime)
+        self.last = snapshot
+        return snapshot
+    }
+}
+
 public class ProcessReader: Reader<[Network_Process]> {
     private let title: String = "Network"
     private let readLock = NSLock()
     private var previous: (uptime: TimeInterval, processes: [Network_Process])?
+    // resolved display names by pid; entries drop out when the pid leaves nettop's list
+    private var names: [Int: String] = [:]
     
     private var numberOfProcesses: Int {
         get {
@@ -869,21 +926,17 @@ public class ProcessReader: Reader<[Network_Process]> {
             return
         }
         
-        guard let output = process(
-            path: "/usr/bin/nettop",
-            arguments: ["-P", "-L", "1", "-n", "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"],
-            environment: [
-                "NSUnbufferedIO": "YES",
-                "LC_ALL": "en_US.UTF-8"
-            ],
-            timeout: 5
-        ) else {
+        let interval = self.interval ?? Double(self.defaultInterval)
+        guard let snapshot = Nettop.shared.snapshot(maxAge: interval * 0.9) else {
             self.previous = nil
             return
         }
-        
-        let uptime = ProcessInfo.processInfo.systemUptime
+        // the usage reader may have produced this snapshot already; never count the same one twice
+        if let previous = self.previous, previous.uptime == snapshot.uptime { return }
+        let output = snapshot.output
+        let uptime = snapshot.uptime
         let date = Date()
+        var names: [Int: String] = [:]
         var list: [Network_Process] = []
         var firstLine = false
         output.enumerateLines { (line, _) in
@@ -903,11 +956,14 @@ public class ProcessReader: Reader<[Network_Process]> {
             if let pid = nameArray.last {
                 process.pid = Int(pid) ?? 0
             }
-            if let app = NSRunningApplication(processIdentifier: pid_t(process.pid) ) {
+            if let name = self.names[process.pid] {
+                process.name = name
+            } else if let app = NSRunningApplication(processIdentifier: pid_t(process.pid) ) {
                 process.name = app.localizedName ?? nameArray.dropLast().joined(separator: ".")
             } else {
                 process.name = nameArray.dropLast().joined(separator: ".")
             }
+            names[process.pid] = process.name
             
             if process.name.isEmpty {
                 process.name = "\(process.pid)"
@@ -916,7 +972,7 @@ public class ProcessReader: Reader<[Network_Process]> {
             list.append(process)
         }
         
-        let interval = self.interval ?? Double(self.defaultInterval)
+        self.names = names
         let elapsed = self.previous.map { uptime - $0.uptime } ?? 0
         guard let previous = self.previous, elapsed > 0, elapsed <= interval * 3 else {
             self.previous = (uptime, list)
