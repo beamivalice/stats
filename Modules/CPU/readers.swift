@@ -275,23 +275,40 @@ public class TemperatureReader: Reader<Double> {
         }
     }
     
+    // Which SMC keys exist is fixed per machine: Apple Silicon has none of the five Intel keys, which used to be
+    // probed (and missed) on every reading before the per-core list. Present keys are found once and re-probed
+    // every 5 minutes in case a read failed transiently.
+    private static let legacyKeys = ["TC0D", "TC0E", "TC0F", "TC0P", "TC0H"]
+    private let probeLock = NSLock()
+    private var probed: (legacy: [String], list: [String], at: TimeInterval)?
+    
+    private func presentKeys() -> (legacy: [String], list: [String]) {
+        self.probeLock.lock()
+        defer { self.probeLock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let probed = self.probed, now - probed.at < 300 {
+            return (probed.legacy, probed.list)
+        }
+        let legacy = Self.legacyKeys.filter { SMC.shared.getValue($0) != nil }
+        let list = self.list.filter { SMC.shared.getValue($0) != nil }
+        self.probed = (legacy, list, now)
+        return (legacy, list)
+    }
+    
     public override func read() {
         var temperature: Double? = nil
+        let keys = self.presentKeys()
         
-        if let value = SMC.shared.getValue("TC0D"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0E"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0F"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0P"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0H"), value < 110 {
-            temperature = value
-        } else {
+        for key in keys.legacy {
+            if let value = SMC.shared.getValue(key), value < 110 {
+                temperature = value
+                break
+            }
+        }
+        if temperature == nil {
             var total: Double = 0
             var counter: Double = 0
-            self.list.forEach { (key: String) in
+            keys.list.forEach { (key: String) in
                 if let value = SMC.shared.getValue(key), value >= 10 && value <= 120 {
                     total += value
                     counter += 1
@@ -319,7 +336,6 @@ public class FrequencyReader: Reader<CPU_Frequency> {
     private var subscription: IOReportSubscriptionRef? = nil
     private var prev: (samples: CFDictionary, time: TimeInterval)? = nil
     
-    private let measurementCount: Int = 4
     private let isReadingQueue = DispatchQueue(label: "com.example.isReadingQueue")
     
     private var _isReading: Bool = false
@@ -478,34 +494,32 @@ public class FrequencyReader: Reader<CPU_Frequency> {
         return channel
     }
     
+    // One IOReport sample per tick, diffed against the previous tick: the residency average then covers the whole
+    // interval, and the channel tables are walked once instead of four times inside a 500 ms window. Without a recent
+    // baseline (first read, popup reopened) a short 250 ms window is used so the first value is not an average over
+    // the time the popup was closed.
     private func getSamples() async -> [([IOSample], TimeInterval)] {
-        let duration = 500
-        let step = UInt64(duration / self.measurementCount)
-        var samples = [([IOSample], TimeInterval)]()
-        guard let initialSample = self.getSample() else { return samples }
-        var prev = self.prev ?? initialSample
-        
-        for _ in 0..<self.measurementCount {
-            let milliseconds = UInt64(step) * 1_000_000
-            do {
-                try await Task.sleep(nanoseconds: milliseconds)
-            } catch {
-                if Task.isCancelled { return [] }
-                continue
-            }
-            
-            guard let next = self.getSample() else { continue }
-            
-            if let diffCF = IOReportCreateSamplesDelta(prev.samples, next.samples, nil) {
-                let diff = diffCF.takeRetainedValue()
-                let elapsed = next.time - prev.time
-                samples.append((self.collectIOSamples(data: diff), max(elapsed, TimeInterval(1))))
-            }
-            prev = next
+        guard let start = self.getSample() else { return [] }
+        let interval = self.interval ?? Double(self.defaultInterval)
+        if let prev = self.prev, start.time - prev.time > 0, start.time - prev.time <= interval * 3 {
+            self.prev = start
+            return self.delta(from: prev, to: start).map { [$0] } ?? []
         }
         
-        self.prev = prev
-        return samples
+        do {
+            try await Task.sleep(nanoseconds: 250_000_000)
+        } catch {
+            return []
+        }
+        guard let next = self.getSample() else { return [] }
+        self.prev = next
+        return self.delta(from: start, to: next).map { [$0] } ?? []
+    }
+    
+    private func delta(from prev: (samples: CFDictionary, time: TimeInterval), to next: (samples: CFDictionary, time: TimeInterval)) -> ([IOSample], TimeInterval)? {
+        guard let diffCF = IOReportCreateSamplesDelta(prev.samples, next.samples, nil) else { return nil }
+        let diff = diffCF.takeRetainedValue()
+        return (self.collectIOSamples(data: diff), max(next.time - prev.time, TimeInterval(1)))
     }
     
     private func getSample() -> (samples: CFDictionary, time: TimeInterval)? {
@@ -593,39 +607,10 @@ public class AverageLoadReader: Reader<CPU_AverageLoad> {
         self.setInterval(15)
     }
     
+    // getloadavg() returns the numbers `uptime` prints, without spawning a process every 15 seconds
     public override func read() {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/uptime")
-        
-        let outputPipe = Pipe()
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-        }
-        task.standardOutput = outputPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("error read uptime: \(err.localizedDescription)", log: self.log)
-            return
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        guard let raw = String(data: outputData, encoding: .utf8), let line = raw.split(separator: "\n").first else {
-            return
-        }
-        
-        let str = line.trimmingCharacters(in: .whitespaces)
-        let strFind = str.findAndCrop(pattern: "(\\d+(.|,)\\d+ *){3}$")
-        let strArr = strFind.cropped.split(separator: " ")
-        guard strArr.count == 3 else { return }
-        
-        var list: [Double] = []
-        strArr.forEach { (n: Substring) in
-            let value = Double(n.replacingOccurrences(of: ",", with: ".")) ?? 0
-            list.append(value)
-        }
-        guard list.count == 3 else { return }
+        var list = [Double](repeating: 0, count: 3)
+        guard getloadavg(&list, 3) == 3 else { return }
         
         self.load.load1 = list[0]
         self.load.load5 = list[1]
