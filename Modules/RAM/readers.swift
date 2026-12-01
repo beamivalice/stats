@@ -130,125 +130,73 @@ public class ProcessReader: Reader<[TopProcess]> {
         self.setInterval(Store.shared.int(key: "\(self.title)_updateTopInterval", defaultValue: 1))
     }
     
-    // While the popup is open, one long-running `top` streams a sample every interval instead of a new `top -l 1`
-    // being spawned each tick: a spawn costs ~150 ms of CPU (setuid top scans every process from scratch), a streamed
-    // sample ~30 ms. `top` is kept (rather than libproc) because only it can read root and other users' processes.
-    private let stream = TopStream()
+    // Rows come from the shared ProcessSampler (libproc for the user's processes, a slow `top` stream for root
+    // and other users' ones while a popup is open) instead of a `top -l 1` spawn every second (~150 ms CPU each).
     private var names: [Int: String] = [:]
     private let namesLock = NSLock()
     
     public override func read() {
-        if self.numberOfProcesses == 0 {
-            self.stream.stop()
-            return
-        }
-        
+        let limit = self.numberOfProcesses
+        guard limit > 0 else { return }
         if self.active && !self.isLocked {
-            let arguments = self.topArguments(samples: 0)
-            self.stream.ensure(arguments: arguments) { [weak self] lines in
-                guard let self, self.active, !self.isLocked else { return }
-                self.deliver(lines)
-            }
+            ProcessSampler.shared.acquire("RAM")
+        }
+        let samples = ProcessSampler.shared.sample()
+        
+        if !self.combinedProcesses {
+            let rows = samples.sorted { $0.memory > $1.memory }.prefix(limit)
+            self.callback(self.named(rows.map { ($0.pid, $0.command, Double($0.memory)) }))
             return
         }
         
-        // one-off read (popup content prepared before it is opened): a single sample
-        self.stream.stop()
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
-        task.arguments = self.topArguments(samples: 1)
-        
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
-        }
-        
-        task.standardOutput = outputPipe
-        task.standardError = errorPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("top(): \(err.localizedDescription)", log: self.log)
-            return
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        _ = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(decoding: outputData, as: UTF8.self)
-        guard !output.isEmpty else { return }
-        
-        var lines: [Substring] = []
-        var header = false
-        for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
-            if !header {
-                header = line.hasPrefix("PID")
-                continue
+        var groups: [Int: (usage: Double, command: String, top: Int64)] = [:]
+        for sample in samples {
+            let responsible = ProcessReader.getResponsiblePid(sample.pid)
+            var group = groups[responsible] ?? (0, sample.command, -1)
+            group.usage += Double(sample.memory)
+            if sample.memory > group.top {
+                group.top = sample.memory
+                group.command = sample.command
             }
-            lines.append(line)
+            groups[responsible] = group
         }
-        self.deliver(lines)
+        let rows = groups.sorted { $0.value.usage > $1.value.usage }.prefix(limit)
+        self.callback(self.named(rows.map { ($0.key, $0.value.command, $0.value.usage) }))
     }
     
     public override func pause() {
         super.pause()
-        self.stream.stop()
+        ProcessSampler.shared.release("RAM")
     }
     
     public override func stop() {
         super.stop()
-        self.stream.stop()
+        ProcessSampler.shared.release("RAM")
     }
     
-    private func topArguments(samples: Int) -> [String] {
-        let interval = max(1, Int((self.interval ?? Double(self.defaultInterval)).rounded()))
-        var arguments = ["-l", "\(samples)", "-s", "\(interval)", "-F", "-R", "-o", "mem"]
-        if !self.combinedProcesses {
-            arguments += ["-n", "\(self.numberOfProcesses)"]
-        }
-        return arguments + ["-stats", "pid,command,mem"]
-    }
-    
-    private func deliver(_ lines: [Substring]) {
+    // display names are only resolved for the rows shown, and cached while the pid stays in the list
+    private func named(_ rows: [(pid: Int, command: String, usage: Double)]) -> [TopProcess] {
         self.namesLock.lock()
+        defer { self.namesLock.unlock() }
         var names: [Int: String] = [:]
-        var processes: [TopProcess] = []
-        for line in lines {
-            guard let parsed = ProcessReader.parseLine(line) else { continue }
-            let name = self.names[parsed.pid] ?? ProcessReader.displayName(pid: parsed.pid, command: parsed.command)
-            names[parsed.pid] = name
-            processes.append(TopProcess(pid: parsed.pid, name: name, usage: parsed.usage))
+        let list = rows.map { row -> TopProcess in
+            let name = self.names[row.pid] ?? ProcessReader.displayName(pid: row.pid, command: row.command)
+            names[row.pid] = name
+            return TopProcess(pid: row.pid, name: name, usage: row.usage)
         }
         self.names = names
-        self.namesLock.unlock()
-        
-        if !self.combinedProcesses {
-            self.callback(processes)
-            return
+        return list
+    }
+    
+    static func displayName(pid: Int, command: String) -> String {
+        var name: String = command
+        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
+            name = n
         }
-        
-        var processGroups: [Int: [TopProcess]] = [:]
-        for process in processes {
-            processGroups[ProcessReader.getResponsiblePid(process.pid), default: []].append(process)
+        if command.contains("com.apple.Virtua") && name.contains("Docker") {
+            name = "Docker"
         }
-        
-        var result: [TopProcess] = []
-        for (responsiblePid, processes) in processGroups {
-            let totalUsage = processes.reduce(0) { $0 + $1.usage }
-            let name: String
-            if let app = NSRunningApplication(processIdentifier: pid_t(responsiblePid)), let appName = app.localizedName {
-                name = appName
-            } else {
-                name = processes[0].name
-            }
-            result.append(TopProcess(pid: responsiblePid, name: name, usage: totalUsage))
-        }
-        
-        result.sort { $0.usage > $1.usage }
-        self.callback(Array(result.prefix(self.numberOfProcesses)))
+        return name
     }
     
     private static let dynGetResponsiblePidFunc: UnsafeMutableRawPointer? = {
@@ -268,173 +216,5 @@ public class ProcessReader: Reader<[TopProcess]> {
             return childPid
         }
         return Int(responsiblePid)
-    }
-    
-    static public func parseProcess(_ raw: String) -> TopProcess {
-        guard let parsed = ProcessReader.parseLine(Substring(raw)) else {
-            return TopProcess(pid: 0, name: raw.trimmingCharacters(in: .whitespaces), usage: 0)
-        }
-        return TopProcess(pid: parsed.pid, name: ProcessReader.displayName(pid: parsed.pid, command: parsed.command), usage: parsed.usage)
-    }
-    
-    // Parses one `top -stats pid,command,mem` row ("7163* AutoCAD LT 2023  11G  ", "174 WindowServer 1442M+")
-    // without regular expressions; usage keeps the historical units (MB * 1e6, with the same suffix rules).
-    static func parseLine(_ raw: Substring) -> (pid: Int, command: String, usage: Double)? {
-        var tokens = raw.split(separator: " ", omittingEmptySubsequences: true)
-        guard tokens.count >= 2, var pidToken = tokens.first else { return nil }
-        if pidToken.hasSuffix("*") {
-            pidToken = pidToken.dropLast()
-        }
-        guard !pidToken.isEmpty, pidToken.allSatisfy({ $0.isASCII && $0.isNumber }), let pid = Int(pidToken) else { return nil }
-        tokens.removeFirst()
-        if tokens.first == "*" {
-            tokens.removeFirst()
-        }
-        guard let usageString = tokens.popLast() else { return nil }
-        while let last = tokens.last, last.allSatisfy({ $0 == "+" || $0 == "-" }) {
-            tokens.removeLast()
-        }
-        let command = tokens.joined(separator: " ")
-        
-        var usage = Double(usageString.filter("01234567890.".contains)) ?? 0
-        if usageString.last == "G" {
-            usage *= 1024 // apply gigabyte multiplier
-        } else if usageString.last == "K" {
-            usage /= 1024 // apply kilobyte divider
-        } else if usageString.last == "M" && usageString.count == 5 {
-            usage /= 1024
-            usage *= 1000
-        }
-        return (pid, command, usage * Double(1000 * 1000))
-    }
-    
-    static func displayName(pid: Int, command: String) -> String {
-        var name: String = command
-        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
-            name = n
-        }
-        if command.contains("com.apple.Virtua") && name.contains("Docker") {
-            name = "Docker"
-        }
-        return name
-    }
-}
-
-// A long-running `top -l 0` whose samples are parsed as they arrive. Each sample's process rows follow a
-// "PID ..." header; a sample is complete when the next sample's header block starts or, with `-n N`, after N rows.
-internal final class TopStream {
-    private let queue = DispatchQueue(label: "eu.exelban.Stats.RAM.TopStream")
-    private var task: Process?
-    private var arguments: [String] = []
-    private var buffer = Data()
-    private var rows: [Substring] = []
-    private var inRows = false
-    private var expectedRows: Int?
-    private var handler: (([Substring]) -> Void)?
-    
-    func ensure(arguments: [String], handler: @escaping ([Substring]) -> Void) {
-        self.queue.sync {
-            self.handler = handler
-            if let task = self.task, task.isRunning, self.arguments == arguments { return }
-            self.stopLocked()
-            self.startLocked(arguments)
-        }
-    }
-    
-    func stop() {
-        self.queue.sync { self.stopLocked() }
-    }
-    
-    deinit {
-        self.task?.terminate()
-    }
-    
-    private func startLocked(_ arguments: [String]) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
-        task.arguments = arguments
-        let output = Pipe()
-        task.standardOutput = output
-        task.standardError = FileHandle.nullDevice
-        task.standardInput = FileHandle.nullDevice
-        
-        if let index = arguments.firstIndex(of: "-n"), arguments.indices.contains(index + 1) {
-            self.expectedRows = Int(arguments[index + 1])
-        } else {
-            self.expectedRows = nil
-        }
-        self.arguments = arguments
-        self.buffer.removeAll(keepingCapacity: true)
-        self.rows = []
-        self.inRows = false
-        
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard let self else { return }
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            self.queue.async { [weak self] in
-                guard let self, self.task === task else { return }
-                self.consume(data)
-            }
-        }
-        
-        do {
-            try task.run()
-            self.task = task
-        } catch {
-            output.fileHandleForReading.readabilityHandler = nil
-            self.task = nil
-        }
-    }
-    
-    private func stopLocked() {
-        guard let task = self.task else { return }
-        (task.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-        if task.isRunning {
-            task.terminate()
-        }
-        self.task = nil
-        self.buffer.removeAll()
-        self.rows = []
-        self.inRows = false
-    }
-    
-    private func consume(_ data: Data) {
-        self.buffer.append(data)
-        while let newline = self.buffer.firstIndex(of: 0x0A) {
-            let lineData = self.buffer[self.buffer.startIndex..<newline]
-            self.buffer.removeSubrange(self.buffer.startIndex...newline)
-            let line = Substring(String(decoding: lineData, as: UTF8.self))
-            let trimmed = line.drop(while: { $0 == " " })
-            
-            if trimmed.hasPrefix("PID") {
-                self.inRows = true
-                self.rows = []
-                continue
-            }
-            guard self.inRows else { continue }
-            if trimmed.isEmpty || trimmed.hasPrefix("Processes:") {
-                self.flush()
-                continue
-            }
-            self.rows.append(line)
-            if let expected = self.expectedRows, self.rows.count >= expected {
-                self.flush()
-            }
-        }
-    }
-    
-    private func flush() {
-        guard self.inRows else { return }
-        self.inRows = false
-        let rows = self.rows
-        self.rows = []
-        guard !rows.isEmpty, let handler = self.handler else { return }
-        DispatchQueue.global(qos: .utility).async {
-            handler(rows)
-        }
     }
 }

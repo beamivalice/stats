@@ -192,66 +192,44 @@ public class ProcessReader: Reader<[TopProcess]> {
         self.setInterval(Store.shared.int(key: "\(self.title)_updateTopInterval", defaultValue: 1))
     }
     
+    // Rows come from the shared ProcessSampler (libproc CPU-time deltas for the user's processes, a slow `top`
+    // stream for root and other users' ones while a popup is open) instead of spawning `ps` every second.
+    private var names: [Int: String] = [:]
+    
     public override func read() {
-        if self.numberOfProcesses == 0 {
-            return
+        let limit = self.numberOfProcesses
+        guard limit > 0 else { return }
+        if self.active && !self.isLocked {
+            ProcessSampler.shared.acquire("CPU")
         }
+        let rows = ProcessSampler.shared.sample().sorted { $0.cpu > $1.cpu }.prefix(limit)
         
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-Aceo pid,pcpu,comm", "-r"]
-        
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
-        }
-        
-        task.standardOutput = outputPipe
-        task.standardError = errorPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("error read ps: \(err.localizedDescription)", log: self.log)
-            return
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: outputData, encoding: .utf8)
-        _ = String(data: errorData, encoding: .utf8)
-        guard let output, !output.isEmpty else { return }
-        
-        var index = 0
-        var processes: [TopProcess] = []
-        output.enumerateLines { (line, stop) in
-            if index != 0 {
-                let str = line.trimmingCharacters(in: .whitespaces)
-                let pidFind = str.findAndCrop(pattern: "^\\d+")
-                let usageFind = pidFind.remain.findAndCrop(pattern: "^[0-9,.]+ ")
-                let command = usageFind.remain.trimmingCharacters(in: .whitespaces)
-                let pid = Int(pidFind.cropped) ?? 0
-                let usage = Double(usageFind.cropped.replacingOccurrences(of: ",", with: ".")) ?? 0
-                
-                var name: String = command
-                if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
+        var names: [Int: String] = [:]
+        let processes = rows.map { row -> TopProcess in
+            var name = self.names[row.pid] ?? row.command
+            if self.names[row.pid] == nil {
+                if let app = NSRunningApplication(processIdentifier: pid_t(row.pid)), let n = app.localizedName {
                     name = n
                 }
-                if command.contains("com.apple.Virtua") && name.contains("Docker") {
+                if row.command.contains("com.apple.Virtua") && name.contains("Docker") {
                     name = "Docker"
                 }
-                
-                processes.append(TopProcess(pid: pid, name: name, usage: usage))
             }
-            
-            if index == self.numberOfProcesses { stop = true }
-            index += 1
+            names[row.pid] = name
+            return TopProcess(pid: row.pid, name: name, usage: row.cpu)
         }
-        
+        self.names = names
         self.callback(processes)
+    }
+    
+    public override func pause() {
+        super.pause()
+        ProcessSampler.shared.release("CPU")
+    }
+    
+    public override func stop() {
+        super.stop()
+        ProcessSampler.shared.release("CPU")
     }
 }
 
@@ -612,9 +590,10 @@ public class AverageLoadReader: Reader<CPU_AverageLoad> {
         var list = [Double](repeating: 0, count: 3)
         guard getloadavg(&list, 3) == 3 else { return }
         
-        self.load.load1 = list[0]
-        self.load.load5 = list[1]
-        self.load.load15 = list[2]
+        // two decimals, as `uptime` printed them (the popup shows the value as-is)
+        self.load.load1 = (list[0] * 100).rounded() / 100
+        self.load.load5 = (list[1] * 100).rounded() / 100
+        self.load.load15 = (list[2] * 100).rounded() / 100
         
         self.callback(self.load)
     }
