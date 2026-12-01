@@ -234,11 +234,56 @@ public class Network: Module {
         self.settingsView.publicIPRefreshIntervalCallback = { [weak self] in
             self?.setIPUpdater()
         }
+        self.settingsView.readerTypeCallback = { [weak self] in
+            DispatchQueue.global(qos: .background).async { [weak self] in
+                self?.usageReader?.read()
+            }
+        }
+        self.settingsView.textWidgetValueCallback = { [weak self] in
+            self?.updateConnectivityDemand(applyLifecycle: true)
+        }
+        self.notificationsView.connectionStateCallback = { [weak self] in
+            self?.updateConnectivityDemand(applyLifecycle: true)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(self.handleWidgetToggle), name: .toggleWidget, object: nil)
         
+        self.updateConnectivityDemand(applyLifecycle: false)
         self.setReaders([self.usageReader, self.processReader, self.connectivityReader])
         
         self.setIPUpdater()
         self.setUsageReset()
+    }
+    
+    public override func willTerminate() {
+        NettopStream.shared.stopAll()
+    }
+    
+    @objc private func handleWidgetToggle(_ notification: Notification) {
+        if let name = notification.userInfo?["module"] as? String, name != self.config.name {
+            return
+        }
+        self.updateConnectivityDemand(applyLifecycle: true)
+    }
+    
+    private func updateConnectivityDemand(applyLifecycle: Bool) {
+        guard let reader = self.connectivityReader else { return }
+        let hasDotWidget = self.menuBar.widgets.contains(where: { $0.isActive && $0.type == .state })
+        let hasICMPText = self.menuBar.widgets.contains(where: { $0.isActive && $0.type == .text }) && self.textValue.contains("$icmp")
+        let hasNotification = Store.shared.bool(key: "\(self.name)_notifications_connection_state", defaultValue: false)
+        let alwaysOn = hasDotWidget || hasICMPText || hasNotification
+        
+        reader.popup = !alwaysOn
+        reader.preview = !alwaysOn
+        
+        guard applyLifecycle, self.enabled else { return }
+        if alwaysOn || self.isPopupVisible || self.isSettingsVisible {
+            reader.unlock()
+            reader.initStoreValues(title: self.config.name)
+            reader.start()
+        } else {
+            reader.lock()
+            reader.pause()
+        }
     }
     
     public override func isAvailable() -> Bool {
@@ -271,7 +316,7 @@ public class Network: Module {
             }
         }
         
-        self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
+        for w in self.menuBar.widgets where w.isActive {
             switch w.item {
             case let widget as SpeedWidget: widget.setValue(input: download, output: upload)
             case let widget as NetworkChart: widget.setValue(upload: Double(upload), download: Double(download))
@@ -363,7 +408,7 @@ public class Network: Module {
         self.notificationsView.connectivityCallback(value)
         self.previewView.connectivityCallback(value)
         
-        self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
+        for w in self.menuBar.widgets where w.isActive {
             switch w.item {
             case let widget as DotWidget:
                 let value = value.status ? SColor.secondGreen : SColor.secondRed

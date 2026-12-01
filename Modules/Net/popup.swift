@@ -72,10 +72,24 @@ internal class Popup: PopupWrapper {
     private var chartPrefSection: PreferencesSection? = nil
     private var connectivityChart: GridChartView? = nil
     
+    private let stateLock = NSLock()
+    private var isContentLoaded: Bool = false
+    private var pendingUsage: Network_Usage? = nil
+    private var pendingConnectivity: Network_Connectivity?? = nil
+    private var pendingProcesses: [Network_Process]? = nil
+    
     private let processesCache = PopupCache<[Network_Process]>()
     
     private let usageCache = PopupCache<Network_Usage>()
     private let connectivityCache = PopupCache<Network_Connectivity?>()
+    
+    private static let lastResetFormatter: DateComponentsFormatter = {
+        let form = DateComponentsFormatter()
+        form.maximumUnitCount = 2
+        form.unitsStyle = .full
+        form.allowedUnits = [.day, .hour, .minute]
+        return form
+    }()
     
     private var latency: [Double] = []
     private var jitter: [Double] = []
@@ -149,10 +163,29 @@ internal class Popup: PopupWrapper {
             self.addressView?.removeFromSuperview()
         }
         
+        self.stateLock.lock()
+        self.isContentLoaded = true
+        if let usage = self.pendingUsage {
+            self.usageCache.value = usage
+            self.pendingUsage = nil
+        }
+        if let conn = self.pendingConnectivity {
+            self.connectivityCache.value = conn
+            self.pendingConnectivity = nil
+        }
+        if let procs = self.pendingProcesses {
+            self.processesCache.value = procs
+            self.pendingProcesses = nil
+        }
+        self.stateLock.unlock()
+        
         self.resizeToFitContent()
     }
     
     public override func unloadContent() {
+        self.stateLock.lock()
+        self.isContentLoaded = false
+        self.stateLock.unlock()
         self.uploadRow = nil
         self.downloadRow = nil
         self.downloadColorView = nil
@@ -465,17 +498,17 @@ internal class Popup: PopupWrapper {
     
     public func usageCallback(_ value: Network_Usage) {
         let date = Date()
-        self.apply(value, to: self.usageCache, render: self.renderUsage)
+        self.bandwidthHistory.append(upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download), at: date)
         
-        DispatchQueue.main.async {
-            let sample = (upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download), date: date)
-            self.bandwidthHistory.append(upload: sample.upload, download: sample.download, at: sample.date)
-            if let chart = self.chart {
-                chart.setBase(self.base)
-                chart.setSpeedUnit(self.speedUnit)
-                chart.historyUpdated()
-            }
+        self.stateLock.lock()
+        let loaded = self.isContentLoaded
+        if !loaded {
+            self.pendingUsage = value
         }
+        self.stateLock.unlock()
+        guard loaded else { return }
+        
+        self.apply(value, to: self.usageCache, render: self.renderUsage)
     }
     
     private func renderUsage(_ value: Network_Usage) {
@@ -484,33 +517,50 @@ internal class Popup: PopupWrapper {
         self.downloadValue = value.bandwidth.download
         self.setUploadDownloadFields()
         
-        self.totalUploadField?.stringValue = Units(bytes: value.total.upload).getReadableMemory()
-        self.totalDownloadField?.stringValue = Units(bytes: value.total.download).getReadableMemory()
+        let totalUpStr = Units(bytes: value.total.upload).getReadableMemory()
+        if self.totalUploadField?.stringValue != totalUpStr {
+            self.totalUploadField?.stringValue = totalUpStr
+        }
+        let totalDownStr = Units(bytes: value.total.download).getReadableMemory()
+        if self.totalDownloadField?.stringValue != totalDownStr {
+            self.totalDownloadField?.stringValue = totalDownStr
+        }
         
-        let form = DateComponentsFormatter()
-        form.maximumUnitCount = 2
-        form.unitsStyle = .full
-        form.allowedUnits = [.day, .hour, .minute]
-        
-        let duration = value.lastReset.flatMap { form.string(from: $0, to: Date()) }
+        let duration = value.lastReset.flatMap { Self.lastResetFormatter.string(from: $0, to: Date()) }
         let tooltip = duration.map { localizedString("Last reset", $0) }
-        self.totalUploadLabel?.toolTip = tooltip
-        self.totalDownloadLabel?.toolTip = tooltip
+        if self.totalUploadLabel?.toolTip != tooltip {
+            self.totalUploadLabel?.toolTip = tooltip
+        }
+        if self.totalDownloadLabel?.toolTip != tooltip {
+            self.totalDownloadLabel?.toolTip = tooltip
+        }
         
         if let interface = value.interface {
-            self.interfaceField?.stringValue = "\(interface.displayName) (\(interface.BSDName)"
+            var ifaceStr = "\(interface.displayName) (\(interface.BSDName)"
             if let cc = value.wifiDetails.countryCode {
-                self.interfaceField?.stringValue += ", \(cc)"
+                ifaceStr += ", \(cc)"
             }
-            self.interfaceField?.stringValue += ")"
-            self.interfaceStatusField?.stringValue = interface.status ? localizedString("Up") : localizedString("Down")
-            self.macAddressField?.stringValue = interface.address
-            self.interfaceSpeedField?.stringValue = "\(Int(interface.transmitRate.rounded()))Mbps"
+            ifaceStr += ")"
+            if self.interfaceField?.stringValue != ifaceStr {
+                self.interfaceField?.stringValue = ifaceStr
+            }
+            let statusStr = interface.status ? localizedString("Up") : localizedString("Down")
+            if self.interfaceStatusField?.stringValue != statusStr {
+                self.interfaceStatusField?.stringValue = statusStr
+            }
+            if self.macAddressField?.stringValue != interface.address {
+                self.macAddressField?.stringValue = interface.address
+            }
+            let speedStr = "\(Int(interface.transmitRate.rounded()))Mbps"
+            if self.interfaceSpeedField?.stringValue != speedStr {
+                self.interfaceSpeedField?.stringValue = speedStr
+            }
         } else {
-            self.interfaceField?.stringValue = localizedString("Unknown")
-            self.interfaceStatusField?.stringValue = ""
-            self.macAddressField?.stringValue = localizedString("Unknown")
-            self.interfaceSpeedField?.stringValue = localizedString("Unknown")
+            let unknown = localizedString("Unknown")
+            if self.interfaceField?.stringValue != unknown { self.interfaceField?.stringValue = unknown }
+            if self.interfaceStatusField?.stringValue != "" { self.interfaceStatusField?.stringValue = "" }
+            if self.macAddressField?.stringValue != unknown { self.macAddressField?.stringValue = unknown }
+            if self.interfaceSpeedField?.stringValue != unknown { self.interfaceSpeedField?.stringValue = unknown }
         }
         
         if value.connectionType == .wifi {
@@ -528,11 +578,17 @@ internal class Popup: PopupWrapper {
                 resized = true
             }
             
-            self.ssidField?.stringValue = value.wifiDetails.ssid ?? localizedString("Unknown")
+            var ssidStr = value.wifiDetails.ssid ?? localizedString("Unknown")
             if let v = value.wifiDetails.RSSI {
-                self.ssidField?.stringValue += " (\(v))"
+                ssidStr += " (\(v))"
             }
-            self.locationPermissionButton?.title = localizedString(value.wifiLocationAuthorization == .notDetermined ? "Allow access to Wi-Fi details" : "Open Location Settings")
+            if self.ssidField?.stringValue != ssidStr {
+                self.ssidField?.stringValue = ssidStr
+            }
+            let permTitle = localizedString(value.wifiLocationAuthorization == .notDetermined ? "Allow access to Wi-Fi details" : "Open Location Settings")
+            if self.locationPermissionButton?.title != permTitle {
+                self.locationPermissionButton?.title = permTitle
+            }
             self.locationPermissionButton?.isHidden = !accessRequired
             self.ssidField?.isHidden = accessRequired
             if accessRequired, let button = self.locationPermissionButton, let field = self.ssidField {
@@ -543,8 +599,10 @@ internal class Popup: PopupWrapper {
                     y: ((self.ssidView?.bounds.height ?? 22) - button.frame.height) / 2
                 )
             }
-            self.standardField?.stringValue = value.wifiDetails.standard ?? localizedString("Unknown")
-            self.channelField?.stringValue = value.wifiDetails.channel ?? localizedString("Unknown")
+            let standardStr = value.wifiDetails.standard ?? localizedString("Unknown")
+            if self.standardField?.stringValue != standardStr { self.standardField?.stringValue = standardStr }
+            let channelStr = value.wifiDetails.channel ?? localizedString("Unknown")
+            if self.channelField?.stringValue != channelStr { self.channelField?.stringValue = channelStr }
             
             var rssi = localizedString("Unknown")
             if let v = value.wifiDetails.RSSI {
@@ -558,7 +616,10 @@ internal class Popup: PopupWrapper {
             let number = value.wifiDetails.channelNumber ?? localizedString("Unknown")
             let band = value.wifiDetails.channelBand ?? localizedString("Unknown")
             let width = value.wifiDetails.channelWidth ?? localizedString("Unknown")
-            self.channelField?.toolTip = "RSSI: \(rssi)\nNoise: \(noise)\nChannel number: \(number)\nChannel band: \(band)\nChannel width: \(width)\n"
+            let chTip = "RSSI: \(rssi)\nNoise: \(noise)\nChannel number: \(number)\nChannel band: \(band)\nChannel width: \(width)\n"
+            if self.channelField?.toolTip != chTip {
+                self.channelField?.toolTip = chTip
+            }
         } else {
             if self.ssidView?.superview != nil {
                 self.ssidField?.stringValue = localizedString("Unavailable")
@@ -600,7 +661,9 @@ internal class Popup: PopupWrapper {
                     } else {
                         ip += " (\(cc))"
                     }
-                    self.publicIPv4Field?.toolTip = cc
+                    if self.publicIPv4Field?.toolTip != cc {
+                        self.publicIPv4Field?.toolTip = cc
+                    }
                 }
                 if self.publicIPv4Field?.stringValue != ip {
                     self.publicIPv4Field?.stringValue = ip
@@ -625,7 +688,9 @@ internal class Popup: PopupWrapper {
                     } else {
                         ip += " (\(cc))"
                     }
-                    self.publicIPv6Field?.toolTip = cc
+                    if self.publicIPv6Field?.toolTip != cc {
+                        self.publicIPv6Field?.toolTip = cc
+                    }
                 }
                 if self.publicIPv6Field?.stringValue != ip {
                     self.publicIPv6Field?.stringValue = ip
@@ -649,15 +714,16 @@ internal class Popup: PopupWrapper {
                     self.dnsServersField = view.1
                     self.dnsServersView = view.2
                     self.dnsServersField?.isSelectable = true
+                    resized = true
                 }
                 
                 if self.dnsServersField?.stringValue != servers {
                     self.dnsServersField?.stringValue = servers
                 }
-                
-                resized = true
             } else if let view = self.dnsServersView {
                 view.removeFromSuperview()
+                self.dnsServersView = nil
+                self.dnsServersField = nil
                 resized = true
             }
         }
@@ -666,30 +732,36 @@ internal class Popup: PopupWrapper {
             self.resizeToFitContent()
         }
         
-        self.chart?.display()
+        if let chart = self.chart {
+            chart.setBase(self.base)
+            chart.setSpeedUnit(self.speedUnit)
+            chart.historyUpdated()
+        }
     }
     
     public func connectivityCallback(_ value: Network_Connectivity?) {
         let date = Date()
+        if let value {
+            self.connectivityHistory.append(value.status, at: date)
+        }
+        
+        self.stateLock.lock()
         if self.latency.count >= 90 {
             self.latency.remove(at: 0)
         }
         self.latency.append(value?.latency ?? 0)
-        
         if self.jitter.count >= 90 {
             self.jitter.remove(at: 0)
         }
         self.jitter.append(value?.jitter ?? 0)
+        let loaded = self.isContentLoaded
+        if !loaded {
+            self.pendingConnectivity = value
+        }
+        self.stateLock.unlock()
+        guard loaded else { return }
         
         self.apply(value, to: self.connectivityCache, render: self.renderConnectivity)
-        
-        DispatchQueue.main.async {
-            if let value {
-                let sample = (status: value.status, date: date)
-                self.connectivityHistory.append(sample.status, at: sample.date)
-                self.connectivityChart?.historyUpdated()
-            }
-        }
     }
     
     private func renderConnectivity(_ value: Network_Connectivity?) {
@@ -698,23 +770,34 @@ internal class Popup: PopupWrapper {
         var jitter = localizedString("Unknown")
         
         if let v = value {
-            if v.status && !self.latency.isEmpty {
-                latency = "\((self.latency.reduce(0, +) / Double(self.latency.count)).rounded(toPlaces: 2)) ms"
+            self.stateLock.lock()
+            let latCopy = self.latency
+            let jitCopy = self.jitter
+            self.stateLock.unlock()
+            if v.status && !latCopy.isEmpty {
+                latency = "\((latCopy.reduce(0, +) / Double(latCopy.count)).rounded(toPlaces: 2)) ms"
             }
-            if v.status && !self.jitter.isEmpty {
-                jitter = "\((self.jitter.reduce(0, +) / Double(self.jitter.count)).rounded(toPlaces: 2)) ms"
+            if v.status && !jitCopy.isEmpty {
+                jitter = "\((jitCopy.reduce(0, +) / Double(jitCopy.count)).rounded(toPlaces: 2)) ms"
             }
             status = v.status ? localizedString("Online") : localizedString("Offline")
         }
         
-        self.internetStatusField?.stringValue = status
-        self.latencyField?.stringValue = latency
-        self.jitterField?.stringValue = jitter
+        if self.internetStatusField?.stringValue != status { self.internetStatusField?.stringValue = status }
+        if self.latencyField?.stringValue != latency { self.latencyField?.stringValue = latency }
+        if self.jitterField?.stringValue != jitter { self.jitterField?.stringValue = jitter }
         
-        self.connectivityChart?.display()
+        self.connectivityChart?.historyUpdated()
     }
     
     public func processCallback(_ list: [Network_Process]) {
+        self.stateLock.lock()
+        let loaded = self.isContentLoaded
+        if !loaded {
+            self.pendingProcesses = list
+        }
+        self.stateLock.unlock()
+        guard loaded else { return }
         self.apply(list, to: self.processesCache, render: self.renderProcesses)
     }
     
@@ -981,9 +1064,16 @@ private class BandwidthRow: NSView {
     }
     
     public func setSpeed(_ value: String, unit: String) {
-        self.valueView.stringValue = value
-        self.unitView.stringValue = unit
-        self.toolTip = "\(self.title): \(value) \(unit)"
+        if self.valueView.stringValue != value {
+            self.valueView.stringValue = value
+        }
+        if self.unitView.stringValue != unit {
+            self.unitView.stringValue = unit
+        }
+        let tip = "\(self.title): \(value) \(unit)"
+        if self.toolTip != tip {
+            self.toolTip = tip
+        }
     }
     
     public func setColor(_ color: NSColor) {
