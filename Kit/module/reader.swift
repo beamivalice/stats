@@ -279,6 +279,9 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
 }
 
 extension Reader: Reader_p {
+    // true while no popup/settings view consumes this reader (popup readers only read once in that state)
+    public var isLocked: Bool { self.locked }
+    
     public func lock() {
         self.locked = true
     }
