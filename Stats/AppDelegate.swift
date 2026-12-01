@@ -22,7 +22,8 @@ import Bluetooth
 import Clock
 import Remote
 
-let updater = Updater(github: "exelban/stats", url: "https://api.mac-stats.com/release/latest")
+// This fork is built locally; it must not download and install upstream releases over itself.
+let updater = Updater(github: "exelban/stats", url: "https://api.mac-stats.com/release/latest", enabled: false)
 var modules: [Module] = [
     CPU(),
     GPU(),

@@ -46,6 +46,8 @@ internal struct Version {
 public class Updater {
     private let github: URL
     private let server: URL
+    // false in builds that must never replace themselves with an upstream release (personal forks)
+    public let enabled: Bool
     
     private let appName: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as! String
     private let currentVersion: String = "v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as! String)"
@@ -69,7 +71,8 @@ public class Updater {
         }
     }
     
-    public init(github: String, url: String) {
+    public init(github: String, url: String, enabled: Bool = true) {
+        self.enabled = enabled
         self.github = URL(string: "https://api.github.com/repos/\(github)/releases/latest")!
         self.server = URL(string: "\(url)?macOS=\(ProcessInfo().operatingSystemVersion.getFullVersion())")!
     }
@@ -79,6 +82,10 @@ public class Updater {
     }
     
     public func check(force: Bool = false, completion: @escaping (_ result: version_s?, _ error: Error?) -> Void) {
+        guard self.enabled else {
+            completion(nil, "updates are disabled in this build")
+            return
+        }
         if !self.isConnectedToNetwork() {
             completion(nil, "No internet connection")
             return
@@ -148,6 +155,7 @@ public class Updater {
     }
     
     public func download(_ url: URL, progress: @escaping (_ progress: Progress) -> Void = {_ in }, completion: @escaping (_ path: String) -> Void = {_ in }) {
+        guard self.enabled else { return }
         let downloadTask = URLSession.shared.downloadTask(with: url) { urlOrNil, _, _ in
             guard let fileURL = urlOrNil else { return }
             do {
