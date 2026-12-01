@@ -12,10 +12,27 @@
 import Cocoa
 
 public class MemoryWidget: WidgetWrapper {
+    private static let valueFont = NSFont.systemFont(ofSize: 9, weight: .light)
+    private static let rightStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        return style
+    }()
+    
+    private static func utilizationBucket(_ value: Double) -> Int {
+        if value >= 0 && value <= 0.6 {
+            return 0
+        } else if value >= 0.6 && value <= 0.8 {
+            return 1
+        }
+        return 2
+    }
+    
     private var orderReversedState: Bool = false
     private var value: (String, String) = ("0", "0")
     private var percentage: Double = 0
     private var pressureLevel: RAMPressure = .normal
+    private var hasDrawn: Bool = false
     private var symbolsState: Bool = true
     private var colorState: SColor = .monochrome
     
@@ -69,10 +86,13 @@ public class MemoryWidget: WidgetWrapper {
         var value: (String, String) = ("", "")
         var percentage: Double = 0
         var pressureLevel: RAMPressure = .normal
+        var colorState: SColor = .monochrome
         self.queue.sync {
             value = self.value
             percentage = self.percentage
             pressureLevel = self.pressureLevel
+            colorState = self.colorState
+            self.hasDrawn = true
         }
         
         let letterWidth: CGFloat = 8
@@ -83,21 +103,19 @@ public class MemoryWidget: WidgetWrapper {
         let freeY: CGFloat = !self.orderReversedState ? rowHeight+1 : 1
         let usedY: CGFloat = !self.orderReversedState ? 1 : rowHeight+1
         
-        let style = NSMutableParagraphStyle()
-        style.alignment = .right
-        var attributes = [
-            NSAttributedString.Key.font: NSFont.systemFont(ofSize: 9, weight: .light),
-            NSAttributedString.Key.foregroundColor: NSColor.textColor,
-            NSAttributedString.Key.paragraphStyle: style
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: Self.valueFont,
+            .foregroundColor: NSColor.textColor,
+            .paragraphStyle: Self.rightStyle
         ]
         
         if self.symbolsState {
             var rect = CGRect(x: Constants.Widget.margin.x, y: freeY, width: letterWidth, height: rowHeight)
-            var str = NSAttributedString.init(string: "F:", attributes: attributes)
+            var str = NSAttributedString(string: "F:", attributes: attributes)
             str.draw(with: rect)
             
             rect = CGRect(x: Constants.Widget.margin.x, y: usedY, width: letterWidth, height: rowHeight)
-            str = NSAttributedString.init(string: "U:", attributes: attributes)
+            str = NSAttributedString(string: "U:", attributes: attributes)
             str.draw(with: rect)
             
             x = letterWidth + Constants.Widget.spacing*2
@@ -106,7 +124,7 @@ public class MemoryWidget: WidgetWrapper {
         
         var freeColor: NSColor = .controlAccentColor
         var usedColor: NSColor = .controlAccentColor
-        switch self.colorState {
+        switch colorState {
         case .systemAccent:
             freeColor = .controlAccentColor
             usedColor = .controlAccentColor
@@ -120,18 +138,18 @@ public class MemoryWidget: WidgetWrapper {
             freeColor = (self.isDarkMode ? NSColor.white : NSColor.black)
             usedColor = (self.isDarkMode ? NSColor.white : NSColor.black)
         default:
-            freeColor = self.colorState.additional as? NSColor ?? .controlAccentColor
-            usedColor = self.colorState.additional as? NSColor ?? .controlAccentColor
+            freeColor = colorState.additional as? NSColor ?? .controlAccentColor
+            usedColor = colorState.additional as? NSColor ?? .controlAccentColor
         }
         
-        attributes[NSAttributedString.Key.foregroundColor] = freeColor
+        attributes[.foregroundColor] = freeColor
         var rect = CGRect(x: x, y: freeY, width: width - x, height: rowHeight)
-        var str = NSAttributedString.init(string: value.0, attributes: attributes)
+        var str = NSAttributedString(string: value.0, attributes: attributes)
         str.draw(with: rect)
         
-        attributes[NSAttributedString.Key.foregroundColor] = usedColor
+        attributes[.foregroundColor] = usedColor
         rect = CGRect(x: x, y: usedY, width: width - x, height: rowHeight)
-        str = NSAttributedString.init(string: value.1, attributes: attributes)
+        str = NSAttributedString(string: value.1, attributes: attributes)
         str.draw(with: rect)
         
         self.setWidth(width + (Constants.Widget.margin.x*2))
@@ -139,10 +157,14 @@ public class MemoryWidget: WidgetWrapper {
     
     public func setValue(_ value: (String, String), usedPercentage: Double) {
         let updated = self.queue.sync { () -> Bool in
-            guard self.value != value || self.percentage != usedPercentage else { return false }
+            let textChanged = self.value != value
+            let colorChanged = self.colorState == .utilization && (
+                Self.utilizationBucket(self.percentage) != Self.utilizationBucket(usedPercentage) ||
+                Self.utilizationBucket(1 - self.percentage) != Self.utilizationBucket(1 - usedPercentage)
+            )
             self.value = value
             self.percentage = usedPercentage
-            return true
+            return !self.hasDrawn || textChanged || colorChanged
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -154,7 +176,7 @@ public class MemoryWidget: WidgetWrapper {
         let updated = self.queue.sync { () -> Bool in
             guard self.pressureLevel != newPressureLevel else { return false }
             self.pressureLevel = newPressureLevel
-            return true
+            return self.colorState == .pressure || !self.hasDrawn
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -198,8 +220,11 @@ public class MemoryWidget: WidgetWrapper {
     
     @objc private func toggleColor(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        self.colorState = SColor.fromString(key, defaultValue: self.colorState)
-        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: self.colorState.key)
+        let color = SColor.fromString(key, defaultValue: self.colorState)
+        self.queue.sync {
+            self.colorState = color
+        }
+        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: color.key)
         self.display()
     }
 }

@@ -12,6 +12,13 @@
 import Cocoa
 
 public class LineChart: WidgetWrapper {
+    private static let valueFont = NSFont.systemFont(ofSize: 8, weight: .regular)
+    private static let rightStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        return style
+    }()
+    
     private var labelState: Bool = false
     private var boxState: Bool = true
     private var frameState: Bool = false
@@ -22,12 +29,8 @@ public class LineChart: WidgetWrapper {
     private var historyCount: Int = 60
     private var scaleState: Scale = .none
     
-    private var chart: LineChartView = LineChartView(frame: NSRect(
-        x: 0,
-        y: 0,
-        width: 32,
-        height: Constants.Widget.height - (2*Constants.Widget.margin.y)
-    ), num: 60, animation: false)
+    private let history: LineChartData
+    private let chart: LineChartView
     private var colors: [SColor] = SColor.allCases.filter({ $0 != SColor.cluster })
     private var _value: Double = 0
     private var _pressureLevel: RAMPressure = .normal
@@ -61,6 +64,15 @@ public class LineChart: WidgetWrapper {
     public var NSLabelCharts: [NSAttributedString] = []
     
     public init(title: String, config: NSDictionary?, preview: Bool = false) {
+        let history = LineChartData(capacity: 60)
+        self.history = history
+        self.chart = LineChartView(frame: NSRect(
+            x: 0,
+            y: 0,
+            width: 32,
+            height: Constants.Widget.height - (2*Constants.Widget.margin.y)
+        ), num: 60, animation: false, history: history)
+        
         var widgetTitle: String = title
         if config != nil {
             if let titleFromConfig = config!["Title"] as? String {
@@ -189,22 +201,19 @@ public class LineChart: WidgetWrapper {
         }
         
         if self.valueState {
-            let style = NSMutableParagraphStyle()
-            style.alignment = .right
-            
             var valueColor = self.isDarkMode ? NSColor.white : NSColor.black
             if self.valueColorState {
                 valueColor = color
             }
             
-            let stringAttributes = [
-                NSAttributedString.Key.font: NSFont.systemFont(ofSize: 8, weight: .regular),
-                NSAttributedString.Key.foregroundColor: valueColor,
-                NSAttributedString.Key.paragraphStyle: style
+            let stringAttributes: [NSAttributedString.Key: Any] = [
+                .font: Self.valueFont,
+                .foregroundColor: valueColor,
+                .paragraphStyle: Self.rightStyle
             ]
             
             let rect = CGRect(x: x+2, y: boxSize.height-7, width: boxSize.width - 2, height: 7)
-            let str = NSAttributedString.init(string: "\(Int((value.rounded(toPlaces: 2)) * 100))%", attributes: stringAttributes)
+            let str = NSAttributedString(string: "\(Int((value.rounded(toPlaces: 2)) * 100))%", attributes: stringAttributes)
             str.draw(with: rect)
             
             boxSize.height = offset == 0.5 ? 10 : 9
@@ -254,7 +263,7 @@ public class LineChart: WidgetWrapper {
         self.queue.sync {
             self._value = newValue
         }
-        self.chart.addValue(newValue)
+        self.history.append(DoubleValue(newValue))
         DispatchQueue.main.async(execute: {
             self.needsDisplay = true
         })

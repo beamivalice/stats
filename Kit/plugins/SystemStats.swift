@@ -32,12 +32,21 @@ public class SystemStats {
     static public var brokerHost = URL(string: "wss://broker.system-stats.com:8084/mqtt")!
     static public var appHost = URL(string: "https://app.system-stats.com")!
     
+    private let stateLock = NSLock()
+    private var _monitoring: Bool = true
     public var monitoring: Bool {
-        get { Store.shared.bool(key: "remote_monitoring", defaultValue: true) }
+        get {
+            self.stateLock.lock()
+            defer { self.stateLock.unlock() }
+            return self._monitoring
+        }
         set {
+            self.stateLock.lock()
+            self._monitoring = newValue
+            self.stateLock.unlock()
             Store.shared.set(key: "remote_monitoring", value: newValue)
             if !newValue {
-                self.mqtt.discardMetrics()
+                self.currentMQTT?.discardMetrics()
             }
             if newValue {
                 self.start()
@@ -77,12 +86,49 @@ public class SystemStats {
     public var plan: AccountPlan?
     
     private let log: NextLog
-    private var mqtt: MQTTManager = MQTTManager()
-    public let session: URLSession = {
+    private let mqttLock = NSLock()
+    private var _mqtt: MQTTManager?
+    private var currentMQTT: MQTTManager? {
+        self.mqttLock.lock()
+        defer { self.mqttLock.unlock() }
+        return self._mqtt
+    }
+    private func ensureMQTT() -> MQTTManager {
+        self.mqttLock.lock()
+        defer { self.mqttLock.unlock() }
+        if let existing = self._mqtt {
+            return existing
+        }
+        let mqtt = MQTTManager()
+        mqtt.commandCallback = { [weak self] cmd, payload in
+            self?.command(cmd: cmd, payload: payload)
+        }
+        mqtt.registerCallback = { [weak self] in
+            self?.registerDevice()
+        }
+        mqtt.unregisterHandler = { [weak self] in
+            guard let self else { return }
+            info("Unregistered from MQTT broker, stopping Remote...", log: self.log)
+            self.logout()
+        }
+        self._mqtt = mqtt
+        return mqtt
+    }
+    
+    private let sessionLock = NSLock()
+    private var _session: URLSession?
+    public var session: URLSession {
+        self.sessionLock.lock()
+        defer { self.sessionLock.unlock() }
+        if let existing = self._session {
+            return existing
+        }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
-        return URLSession(configuration: config)
-    }()
+        let created = URLSession(configuration: config)
+        self._session = created
+        return created
+    }
     
     private var lastSleepTime: Date?
     private var lastRegisterTime: Date?
@@ -129,6 +175,7 @@ public class SystemStats {
     
     public init() {
         self.log = NextLog.shared.copy(category: "Remote")
+        self._monitoring = Store.shared.bool(key: "remote_monitoring", defaultValue: true)
         
         let id: UUID
         if Store.shared.exist(key: "remote_id"),
@@ -148,18 +195,6 @@ public class SystemStats {
         }
         self.id = id
         
-        self.mqtt.commandCallback = { [weak self] cmd, payload in
-            self?.command(cmd: cmd, payload: payload)
-        }
-        self.mqtt.registerCallback = { [weak self] in
-            self?.registerDevice()
-        }
-        self.mqtt.unregisterHandler = { [weak self] in
-            guard let self else { return }
-            info("Unregistered from MQTT broker, stopping Remote...", log: self.log)
-            self.logout()
-        }
-        
         if self.auth.hasCredentials() {
             info("Found auth credentials for remote monitoring, starting Remote...", log: self.log)
             self.start()
@@ -169,7 +204,7 @@ public class SystemStats {
     }
     
     deinit {
-        self.mqtt.disconnect()
+        self.currentMQTT?.disconnect()
         NotificationCenter.default.removeObserver(self, name: .remoteLoginSuccess, object: nil)
     }
     
@@ -196,7 +231,7 @@ public class SystemStats {
         self.sensorNamesRetryAfter = .distantPast
         self.lastRegisterTime = nil
         self.cooldownLock.unlock()
-        self.mqtt.disconnect()
+        self.currentMQTT?.disconnect()
         self.plan = nil
         self.isAuthorized = false
         debug("Logout successfully from Stats Remote", log: self.log)
@@ -225,8 +260,9 @@ public class SystemStats {
     }
     
     public func send(key: String, value: Any) {
+        guard self.isAuthorized else { return }
         guard self.shouldSendMetric(key: key), let v = value as? RemoteType else { return }
-        self.mqtt.publishMetric(key: key, value: v)
+        self.currentMQTT?.publishMetric(key: key, value: v)
     }
     
     public func isMonitoringEnabled(for module: String) -> Bool {
@@ -236,13 +272,14 @@ public class SystemStats {
     public func setMonitoring(_ enabled: Bool, for module: String) {
         Store.shared.set(key: "\(module)_system_stats", value: enabled)
         if !enabled {
-            self.mqtt.discardMetrics(for: module)
+            self.currentMQTT?.discardMetrics(for: module)
         }
     }
     
     fileprivate func shouldSendMetric(key: String) -> Bool {
+        guard self.isAuthorized && self.monitoring else { return false }
         guard key != "Disk@SMARTReader" else { return false }
-        guard self.monitoring && self.isAuthorized, let module = key.split(separator: "@").first else { return false }
+        guard let module = key.split(separator: "@").first else { return false }
         guard module != "Sensors" || self.plan == .pro || self.plan == .organization else { return false }
         return self.isMonitoringEnabled(for: String(module))
     }
@@ -250,12 +287,12 @@ public class SystemStats {
     @objc private func successLogin() {
         self.isAuthorized = true
         NotificationCenter.default.post(name: .remoteState, object: nil, userInfo: ["auth": self.isAuthorized])
-        self.mqtt.connect()
+        self.ensureMQTT().connect()
         debug("Login successfully on Stats Remote", log: self.log)
     }
     
     public func start() {
-        self.mqtt.connect()
+        self.ensureMQTT().connect()
     }
     
     fileprivate func authorize(rejectedToken: String? = nil, completion: @escaping (Result<String, Error>) -> Void) {
@@ -319,12 +356,12 @@ public class SystemStats {
     }
     
     private func stop() {
-        self.mqtt.disconnect()
+        self.currentMQTT?.disconnect()
         NotificationCenter.default.post(name: .remoteState, object: nil, userInfo: ["auth": self.isAuthorized])
     }
     
     public func terminate() {
-        self.mqtt.disconnect()
+        self.currentMQTT?.disconnect()
     }
     
     public func setSensorNames(_ names: [String: String]) {
@@ -479,7 +516,7 @@ public class SystemStats {
             guard self.update else { return }
             debug("received update command", log: self.log)
             self.triggerUpdate()
-            self.mqtt.controlAck(cmd)
+            self.currentMQTT?.controlAck(cmd)
             return
         }
         
@@ -493,7 +530,7 @@ public class SystemStats {
         case "sleep":
             self.sleep()
         case "restart-client":
-            self.mqtt.controlAck(cmd)
+            self.currentMQTT?.controlAck(cmd)
             restartApp(self)
         case "volume":
             guard let payload else { return }
@@ -525,7 +562,7 @@ public class SystemStats {
         default: return
         }
         
-        self.mqtt.controlAck(cmd)
+        self.currentMQTT?.controlAck(cmd)
     }
 }
 
@@ -686,11 +723,19 @@ public class RemoteAuth {
     private var isRefreshing = false
     private var refreshCompletions: [(Result<String, Error>) -> Void] = []
     
-    private let session: URLSession = {
+    private var _session: URLSession?
+    private var session: URLSession {
+        self.credentialLock.lock()
+        defer { self.credentialLock.unlock() }
+        if let existing = self._session {
+            return existing
+        }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
-        return URLSession(configuration: config)
-    }()
+        let created = URLSession(configuration: config)
+        self._session = created
+        return created
+    }
     
     private static let formAllowed: CharacterSet = CharacterSet(charactersIn:
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -709,7 +754,7 @@ public class RemoteAuth {
     }
     
     deinit {
-        self.session.invalidateAndCancel()
+        self._session?.invalidateAndCancel()
     }
     
     public func isAuthorized(completion: @escaping (Bool) -> Void) {
