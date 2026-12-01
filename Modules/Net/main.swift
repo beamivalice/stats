@@ -420,24 +420,6 @@ public class Network: Module {
     
     private func setIPUpdater() {
         self.ipUpdater.invalidate()
-        
-        switch self.publicIPRefreshInterval {
-        case "hour":
-            self.ipUpdater.interval = 60 * 60
-        case "12":
-            self.ipUpdater.interval = 60 * 60 * 12
-        case "24":
-            self.ipUpdater.interval = 60 * 60 * 24
-        default: return
-        }
-        
-        self.ipUpdater.repeats = true
-        self.ipUpdater.schedule { (completion: @escaping NSBackgroundActivityScheduler.CompletionHandler) in
-            guard self.enabled && self.isAvailable() else { return }
-            debug("going to automatically refresh IP address...")
-            NotificationCenter.default.post(name: .refreshPublicIP, object: nil, userInfo: nil)
-            completion(NSBackgroundActivityScheduler.Result.finished)
-        }
     }
     
     private func setUsageReset() {

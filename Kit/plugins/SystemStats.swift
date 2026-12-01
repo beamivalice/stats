@@ -175,95 +175,31 @@ public class SystemStats {
     
     public init() {
         self.log = NextLog.shared.copy(category: "Remote")
-        self._monitoring = Store.shared.bool(key: "remote_monitoring", defaultValue: true)
+        self._monitoring = false
         
-        let id: UUID
-        if Store.shared.exist(key: "remote_id"),
-           let existing = UUID(uuidString: Store.shared.string(key: "remote_id", defaultValue: "")) {
-            id = existing
-            if Store.shared.exist(key: "telemetry_id") {
-                Store.shared.remove("telemetry_id")
-            }
-        } else if Store.shared.exist(key: "telemetry_id"),
-                  let migrated = UUID(uuidString: Store.shared.string(key: "telemetry_id", defaultValue: "")) {
-            id = migrated
-            Store.shared.set(key: "remote_id", value: id.uuidString)
+        // Remove any legacy telemetry/remote tracking IDs; do not persist a machine identifier or contact cloud services.
+        if Store.shared.exist(key: "telemetry_id") {
             Store.shared.remove("telemetry_id")
-        } else {
-            id = UUID()
-            Store.shared.set(key: "remote_id", value: id.uuidString)
         }
-        self.id = id
-        
-        if self.auth.hasCredentials() {
-            info("Found auth credentials for remote monitoring, starting Remote...", log: self.log)
-            self.start()
+        if Store.shared.exist(key: "remote_id") {
+            Store.shared.remove("remote_id")
         }
-        
-        NotificationCenter.default.addObserver(self, selector: #selector(self.successLogin), name: .remoteLoginSuccess, object: nil)
+        self.id = UUID()
     }
     
     deinit {
         self.currentMQTT?.disconnect()
-        NotificationCenter.default.removeObserver(self, name: .remoteLoginSuccess, object: nil)
     }
     
-    public func login() {
-        self.auth.login { url in
-            guard let url else {
-                error("Empty url when try to login", log: self.log)
-                return
-            }
-            debug("Open \(url) to login to Stats Remote", log: self.log)
-            NSWorkspace.shared.open(url)
-        }
-    }
+    public func login() {}
     
     public func logout() {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { self.logout() }
-            return
-        }
-        self.auth.logout()
-        self.cooldownLock.lock()
-        self.sensorNamesPending = self.sensorNames != nil
-        self.registeringSensorNames = false
-        self.sensorNamesRetryAfter = .distantPast
-        self.lastRegisterTime = nil
-        self.cooldownLock.unlock()
-        self.currentMQTT?.disconnect()
-        self.plan = nil
         self.isAuthorized = false
-        debug("Logout successfully from Stats Remote", log: self.log)
-        NotificationCenter.default.post(name: .remoteState, object: nil, userInfo: ["auth": self.isAuthorized])
     }
     
-    public func deregister() {
-        guard let url = URL(string: "\(SystemStats.host)/v1/machine/\(SystemStats.shared.id.uuidString)/deregister") else { return }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(SystemStats.shared.auth.accessToken)", forHTTPHeaderField: "Authorization")
-        
-        self.authorizedData(for: request) { [weak self] data, response, error in
-            guard let self else { return }
-            if error is CancellationError { return }
-            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
-                debug("Deregistered device: \(SystemStats.shared.id.uuidString)", log: self.log)
-            } else {
-                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
-                let bodyString = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                debug("Deregister remote failed (\(statusCode)): \(bodyString)", log: self.log)
-            }
-            self.logout()
-        }
-    }
+    public func deregister() {}
     
-    public func send(key: String, value: Any) {
-        guard self.isAuthorized else { return }
-        guard self.shouldSendMetric(key: key), let v = value as? RemoteType else { return }
-        self.currentMQTT?.publishMetric(key: key, value: v)
-    }
+    public func send(key: String, value: Any) {}
     
     public func isMonitoringEnabled(for module: String) -> Bool {
         Store.shared.bool(key: "\(module)_system_stats", defaultValue: true)
@@ -291,9 +227,7 @@ public class SystemStats {
         debug("Login successfully on Stats Remote", log: self.log)
     }
     
-    public func start() {
-        self.ensureMQTT().connect()
-    }
+    public func start() {}
     
     fileprivate func authorize(rejectedToken: String? = nil, completion: @escaping (Result<String, Error>) -> Void) {
         let generation = self.auth.generation
@@ -364,13 +298,7 @@ public class SystemStats {
         self.currentMQTT?.disconnect()
     }
     
-    public func setSensorNames(_ names: [String: String]) {
-        self.cooldownLock.lock()
-        defer { self.cooldownLock.unlock() }
-        guard self.sensorNames != names else { return }
-        self.sensorNames = names
-        self.sensorNamesPending = true
-    }
+    public func setSensorNames(_ names: [String: String]) {}
     
     fileprivate func registerPendingSensorNames() {
         self.cooldownLock.lock()
@@ -749,56 +677,21 @@ public class RemoteAuth {
         return Data(body.utf8)
     }
     
-    public init() {
-        RemoteKeychain.migrateFromUserDefaultsIfNeeded()
-    }
+    public init() {}
     
     deinit {
         self._session?.invalidateAndCancel()
     }
     
     public func isAuthorized(completion: @escaping (Bool) -> Void) {
-        self.authorize { result in
-            if case .success = result { completion(true) } else { completion(false) }
-        }
+        completion(false)
     }
     public func hasCredentials() -> Bool {
-        self.credentialLock.lock()
-        defer { self.credentialLock.unlock() }
-        return !self.accessToken.isEmpty && !self.refreshToken.isEmpty
+        false
     }
     
     public func login(completion: @escaping (URL?) -> Void) {
-        let generation = self.generation
-        self.registerDevice { [weak self] device in
-            guard let self, self.generation == generation else {
-                completion(nil)
-                return
-            }
-            guard let device else {
-                completion(nil)
-                return
-            }
-            completion(device.verification_uri_complete)
-            
-            self.deviceCode = device.device_code
-            self.userCode = device.user_code
-            self.interval = device.interval ?? 5
-            
-            self.repeater = Repeater(seconds: self.interval) { [weak self] in
-                guard let self, self.generation == generation else { return }
-                self.pollForToken(generation: generation) { [weak self] error in
-                    guard let self, self.generation == generation else { return }
-                    guard error == nil else {
-                        print(error?.localizedDescription ?? "error pooling for token")
-                        self.repeater?.pause()
-                        self.repeater = nil
-                        return
-                    }
-                }
-            }
-            self.repeater?.start()
-        }
+        completion(nil)
     }
     
     public func logout() {

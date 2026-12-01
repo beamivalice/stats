@@ -138,7 +138,6 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
         if let value {
             self.recordHistory(value)
             self.callbackHandler(value)
-            SystemStats.shared.send(key: self.moduleKey, value: value)
             DB.shared.cache(key: self.moduleKey, value: value)
         }
     }

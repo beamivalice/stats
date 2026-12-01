@@ -20,7 +20,6 @@ import Sensors
 import GPU
 import Bluetooth
 import Clock
-import Remote
 
 // This fork is built locally; it must not download and install upstream releases over itself.
 let updater = Updater(github: "exelban/stats", url: "https://api.mac-stats.com/release/latest", enabled: false)
@@ -33,8 +32,7 @@ var modules: [Module] = [
     Network(),
     Battery(),
     Bluetooth(),
-    Clock(),
-    Remote()
+    Clock()
 ]
 
 @main
@@ -49,8 +47,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     internal var modulesMounted: Bool = false
     
     internal let updateActivity = NSBackgroundActivityScheduler(identifier: "eu.exelban.Stats.updateCheck")
-    internal let supportActivity = NSBackgroundActivityScheduler(identifier: "eu.exelban.Stats.support")
-    internal let supportRetryActivity = NSBackgroundActivityScheduler(identifier: "eu.exelban.Stats.supportRetry")
     
     internal var clickInNotification: Bool = false
     internal var globalKeyMonitor: Any? = nil
@@ -93,9 +89,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForAppPause), name: .pause, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleToggleSettings), name: .toggleSettings, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteAuthenticated), name: .remoteAuthenticated, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteUpdate), name: .remoteUpdate, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(self.handlePopupVisibility), name: .popupVisibilityChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleKeyboardShortcutChange), name: .popupKeyboardShortcutChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleKeyboardShortcutChange), name: .toggleModule, object: nil)
         
@@ -108,7 +101,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func applicationWillTerminate(_ aNotification: Notification) {
         modules.forEach{ $0.terminate() }
         DB.shared.flush()
-        SystemStats.shared.terminate()
     }
     
     func applicationDidUpdate(_ notification: Notification) {
@@ -157,25 +149,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         self.ensureSettingsWindow().open(module: module)
     }
     
-    @objc private func handleRemoteAuthenticated() {
-        DispatchQueue.main.async {
-            self.checkIfShouldShowSupportWindow()
-        }
-    }
-    
-    @objc private func handleRemoteUpdate() {
-        DispatchQueue.main.async {
-            self.checkForNewVersion(silent: true)
-        }
-    }
-    
-    @objc private func handlePopupVisibility(_ notification: Notification) {
-        guard let state = notification.userInfo?["state"] as? Bool, !state else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            self.tryToShowSupportWindow(interaction: true)
-        }
-    }
-    
     private func showSettingsIfNoActiveWidgets() {
         if self.pauseState { return }
         if Store.shared.bool(key: "CombinedModules", defaultValue: false), CombinedModulesWidget.current != .widgets { return }
@@ -196,7 +169,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         w.onClose = { [weak self] in
             self?.settingsWindow = nil
             modules.forEach { $0.releaseSettingsWindow() }
-            self?.tryToShowSupportWindow(interaction: true)
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
                 _ = malloc_zone_pressure_relief(nil, 0)
             }

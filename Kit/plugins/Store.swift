@@ -118,7 +118,7 @@ public class Store {
         guard let id = Bundle.main.bundleIdentifier,
               let dict = NSDictionary(contentsOf: url) as? [String: Any] else { return }
         
-        let keysToPreserve = ["remote_id", "access_token", "refresh_token"]
+        let keysToPreserve: [String] = []
         var importedDict = dict
         
         for key in keysToPreserve {
