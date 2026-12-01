@@ -98,8 +98,9 @@ measure() { # <label>
 [ -x "$DIR/postnote" ] || cc -O2 -framework CoreFoundation -o "$DIR/postnote" "$DIR/postnote.c"
 
 osascript -e 'quit app "Stats"' >/dev/null 2>&1 || true
+sleep 1
 pkill -x Stats >/dev/null 2>&1 || true
-sleep 2
+sleep 1
 open -n "$APP" --args --perf-hooks
 sleep "$SETTLE"
 PID=$(pgrep -nx Stats)

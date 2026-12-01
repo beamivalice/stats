@@ -22,8 +22,18 @@ class Notifications: NotificationsWrapper {
     private let lock = NSLock()
     private var thresholds: [String: Double] = [:]
     private var sensors: [Sensor_p] = []
+    private var uiBuilt: Bool = false
     
     internal var onThresholdsChange: (() -> Void)? = nil
+    
+    internal static func hasConfiguredNotifications(in sensors: [Sensor_p]) -> Bool {
+        let unknownEnabled = Store.shared.bool(key: "Sensors_unknown", defaultValue: false)
+        for s in sensors where s.type == .fan || s.type == .temperature {
+            if !unknownEnabled && s.group == .unknown { continue }
+            if !s.notificationThreshold.isEmpty { return true }
+        }
+        return false
+    }
     
     public init(_ module: ModuleType) {
         super.init(module)
@@ -33,13 +43,27 @@ class Notifications: NotificationsWrapper {
         fatalError("init(coder:) has not been implemented")
     }
     
+    public override func loadUI() {
+        if !self.uiBuilt {
+            self.rebuildUI()
+        }
+    }
+    
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if self.window != nil {
-            self.rebuildUI()
+            if !self.uiBuilt {
+                self.rebuildUI()
+            }
         } else {
-            self.subviews.forEach { $0.removeFromSuperview() }
+            self.clearUI()
         }
+    }
+    
+    private func clearUI() {
+        self.uiBuilt = false
+        guard !self.subviews.isEmpty else { return }
+        self.subviews.forEach { $0.removeFromSuperview() }
     }
     
     private func buildTemperatureLevels() -> [KeyValue_t] {
@@ -83,15 +107,19 @@ class Notifications: NotificationsWrapper {
         
         if self.window != nil {
             self.rebuildUI()
-        } else if !self.subviews.isEmpty {
-            self.subviews.forEach { $0.removeFromSuperview() }
+        } else {
+            self.clearUI()
         }
     }
     
     private func rebuildUI() {
         self.subviews.forEach { $0.removeFromSuperview() }
         let values = self.sensors
-        guard !values.isEmpty else { return }
+        guard !values.isEmpty else {
+            self.uiBuilt = false
+            return
+        }
+        self.uiBuilt = true
         
         let temperatureLevels = self.buildTemperatureLevels()
         

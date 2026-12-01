@@ -14,10 +14,10 @@ import Kit
 
 public class Sensors: Module {
     private var sensorsReader: SensorsReader?
-    private let popupView: Popup
-    private let settingsView: Settings
-    private let portalView: Portal
-    private let notificationsView: Notifications
+    private var popupView: Popup? = nil
+    private var settingsView: Settings? = nil
+    private var portalView: Portal? = nil
+    private var notificationsView: Notifications? = nil
     
     private let stateLock = NSLock()
     private var _selectedSensor: String
@@ -26,25 +26,162 @@ public class Sensors: Module {
     private var _enabledFanKeys: Set<String> = []
     private var _isSettingsOpen: Bool = false
     
+    public override var supportsPortal: Bool { true }
+    
     public init() {
-        self.settingsView = Settings(.sensors)
-        self.popupView = Popup()
-        self.portalView = Portal(.sensors)
-        self.notificationsView = Notifications(.sensors)
         let initialSelected = Store.shared.string(key: "\(ModuleType.sensors.stringValue)_sensor", defaultValue: "Average System Total")
         let initialFanValue = FanValue(rawValue: Store.shared.string(key: "\(ModuleType.sensors.stringValue)_fanValue", defaultValue: "percentage")) ?? .percentage
         self._selectedSensor = initialSelected
         self._fanValueState = initialFanValue
         
-        super.init(
-            moduleType: .sensors,
-            popup: self.popupView,
-            settings: self.settingsView,
-            portal: self.portalView,
-            notifications: self.notificationsView
-        )
+        super.init(moduleType: .sensors)
         guard self.available else { return }
         
+        NotificationCenter.default.addObserver(self, selector: #selector(self.handleWindowOpen), name: .openWindow, object: nil)
+    }
+    
+    deinit {
+        NotificationCenter.default.removeObserver(self, name: .openWindow, object: nil)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makePortal() -> Portal_p? { self.ensurePortalView() }
+    public override func makeNotifications() -> NotificationsWrapper? { self.ensureNotificationsView() }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup()
+        view.onVisibilityChange = { [weak self] visible in
+            guard let self, self.enabled else { return }
+            if visible {
+                self.sensorsReader?.refreshAsync()
+            } else {
+                self.sensorsReader?.cancelPendingFollowUp()
+            }
+        }
+        if let sensors = self.sensorsReader?.list.sensors {
+            view.setup(sensors)
+        }
+        self.stateLock.lock()
+        self.popupView = view
+        self.stateLock.unlock()
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.sensors)
+        view.callback = { [weak self] in
+            self?.sensorsReader?.refreshAsync()
+        }
+        view.onSensorToggle = { [weak self] key, enabled in
+            self?.updateEnabledSensor(key: key, enabled: enabled)
+        }
+        view.onFanValueChange = { [weak self] value in
+            self?.stateLock.lock()
+            self?._fanValueState = value
+            self?.stateLock.unlock()
+        }
+        view.setInterval = { [weak self] value in
+            self?.sensorsReader?.setInterval(value)
+        }
+        view.HIDcallback = { [weak self] in
+            DispatchQueue.global(qos: .background).async {
+                self?.sensorsReader?.HIDCallback()
+                let sensors = self?.sensorsReader?.list.sensors
+                self?.refreshEnabledSensors(from: sensors)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.popupView?.setup(sensors)
+                    self.portalView?.setup(sensors)
+                    self.settingsView?.setList(sensors)
+                    if let sensors, self.notificationsView == nil, Notifications.hasConfiguredNotifications(in: sensors) {
+                        _ = self.ensureNotificationsView()
+                    } else {
+                        self.notificationsView?.setup(sensors)
+                    }
+                }
+            }
+        }
+        view.unknownCallback = { [weak self] in
+            DispatchQueue.global(qos: .background).async {
+                self?.sensorsReader?.unknownCallback()
+                let sensors = self?.sensorsReader?.list.sensors
+                self?.refreshEnabledSensors(from: sensors)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.popupView?.setup(sensors)
+                    self.portalView?.setup(sensors)
+                    self.settingsView?.setList(sensors)
+                    if let sensors, self.notificationsView == nil, Notifications.hasConfiguredNotifications(in: sensors) {
+                        _ = self.ensureNotificationsView()
+                    } else {
+                        self.notificationsView?.setup(sensors)
+                    }
+                }
+            }
+        }
+        view.selectedHandler = { [weak self] value in
+            self?.stateLock.lock()
+            self?._selectedSensor = value
+            self?.stateLock.unlock()
+            self?.sensorsReader?.refreshAsync()
+        }
+        if let sensors = self.sensorsReader?.list.sensors {
+            view.setList(sensors)
+        }
+        self.settingsView = view
+        return view
+    }
+    
+    private func ensurePortalView() -> Portal {
+        if let view = self.portalView { return view }
+        let view = Portal(.sensors)
+        view.ensureLoaded()
+        view.onVisibilityChange = { [weak self] visible in
+            guard let self, self.enabled else { return }
+            if visible {
+                self.sensorsReader?.refreshAsync()
+            } else {
+                self.sensorsReader?.cancelPendingFollowUp()
+            }
+        }
+        if let sensors = self.sensorsReader?.list.sensors {
+            view.setup(sensors)
+        }
+        self.stateLock.lock()
+        self.portalView = view
+        self.stateLock.unlock()
+        return view
+    }
+    
+    private func ensureNotificationsView() -> Notifications {
+        if let view = self.notificationsView { return view }
+        let view = Notifications(.sensors)
+        view.onThresholdsChange = { [weak self] in
+            self?.sensorsReader?.refreshAsync()
+        }
+        if let sensors = self.sensorsReader?.list.sensors {
+            view.setup(sensors)
+        }
+        self.stateLock.lock()
+        self.notificationsView = view
+        self.stateLock.unlock()
+        return view
+    }
+    
+    private static func needsEagerFanControl(in sensors: [Sensor_p]) -> Bool {
+        guard Store.shared.bool(key: "Sensors_speed", defaultValue: false) else { return false }
+        return sensors.contains { s in
+            if let fan = s as? Fan, !fan.isComputed, let mode = fan.customMode, !mode.isAutomatic {
+                return true
+            }
+            return false
+        }
+    }
+    
+    public override func setupReaders() {
         self.sensorsReader = SensorsReader { [weak self] value in
             self?.usageCallback(value)
         }
@@ -60,16 +197,19 @@ public class Sensors: Module {
             let selectedSensor = self._selectedSensor
             let enabledKeys = self._enabledSensorKeys
             let enabledFanKeys = self._enabledFanKeys
+            let popup = self.popupView
+            let portal = self.portalView
+            let notifications = self.notificationsView
             self.stateLock.unlock()
             
-            if self.isPopupVisible || self.popupView.isVisible || self.isSettingsVisible || settingsOpen || self.portalView.isVisible {
+            if self.isPopupVisible || (popup?.isVisible ?? false) || self.isSettingsVisible || settingsOpen || (portal?.isVisible ?? false) {
                 return .all
             }
             if SystemStats.shared.isAuthorized && SystemStats.shared.monitoring && SystemStats.shared.isMonitoringEnabled(for: ModuleType.sensors.stringValue) {
                 return .all
             }
             
-            var keys = self.notificationsView.activeSensorKeys()
+            var keys = notifications?.activeSensorKeys() ?? []
             var includeAllFans = false
             
             for widget in self.menuBar.widgets where widget.isActive {
@@ -90,84 +230,20 @@ public class Sensors: Module {
             return .selective(keys: keys, includeAllFans: includeAllFans)
         }
         
-        self.popupView.onVisibilityChange = { [weak self] visible in
-            guard let self, self.enabled else { return }
-            if visible {
-                self.sensorsReader?.refreshAsync()
-            } else {
-                self.sensorsReader?.cancelPendingFollowUp()
+        if let initialSensors {
+            if Self.needsEagerFanControl(in: initialSensors) {
+                _ = self.ensurePopupView()
             }
-        }
-        self.portalView.onVisibilityChange = { [weak self] visible in
-            guard let self, self.enabled else { return }
-            if visible {
-                self.sensorsReader?.refreshAsync()
-            } else {
-                self.sensorsReader?.cancelPendingFollowUp()
+            if Notifications.hasConfiguredNotifications(in: initialSensors) {
+                _ = self.ensureNotificationsView()
             }
-        }
-        NotificationCenter.default.addObserver(self, selector: #selector(self.handleWindowOpen), name: .openWindow, object: nil)
-        
-        self.settingsView.setList(initialSensors)
-        self.popupView.setup(initialSensors)
-        self.portalView.setup(initialSensors)
-        self.notificationsView.setup(initialSensors)
-        
-        self.settingsView.callback = { [weak self] in
-            self?.sensorsReader?.refreshAsync()
-        }
-        self.settingsView.onSensorToggle = { [weak self] key, enabled in
-            self?.updateEnabledSensor(key: key, enabled: enabled)
-        }
-        self.settingsView.onFanValueChange = { [weak self] value in
-            self?.stateLock.lock()
-            self?._fanValueState = value
-            self?.stateLock.unlock()
-        }
-        self.settingsView.setInterval = { [weak self] value in
-            self?.sensorsReader?.setInterval(value)
-        }
-        self.settingsView.HIDcallback = { [weak self] in
-            DispatchQueue.global(qos: .background).async {
-                self?.sensorsReader?.HIDCallback()
-                let sensors = self?.sensorsReader?.list.sensors
-                self?.refreshEnabledSensors(from: sensors)
-                DispatchQueue.main.async {
-                    self?.popupView.setup(sensors)
-                    self?.portalView.setup(sensors)
-                    self?.settingsView.setList(sensors)
-                    self?.notificationsView.setup(sensors)
-                }
-            }
-        }
-        self.settingsView.unknownCallback = { [weak self] in
-            DispatchQueue.global(qos: .background).async {
-                self?.sensorsReader?.unknownCallback()
-                let sensors = self?.sensorsReader?.list.sensors
-                self?.refreshEnabledSensors(from: sensors)
-                DispatchQueue.main.async {
-                    self?.popupView.setup(sensors)
-                    self?.portalView.setup(sensors)
-                    self?.settingsView.setList(sensors)
-                    self?.notificationsView.setup(sensors)
-                }
-            }
-        }
-        self.settingsView.selectedHandler = { [weak self] value in
-            self?.stateLock.lock()
-            self?._selectedSensor = value
-            self?.stateLock.unlock()
-            self?.sensorsReader?.refreshAsync()
-        }
-        self.notificationsView.onThresholdsChange = { [weak self] in
-            self?.sensorsReader?.refreshAsync()
+            self.settingsView?.setList(initialSensors)
+            self.popupView?.setup(initialSensors)
+            self.portalView?.setup(initialSensors)
+            self.notificationsView?.setup(initialSensors)
         }
         
         self.setReaders([self.sensorsReader])
-    }
-    
-    deinit {
-        NotificationCenter.default.removeObserver(self, name: .openWindow, object: nil)
     }
     
     @objc private func handleWindowOpen(_ notification: Notification) {
@@ -236,19 +312,22 @@ public class Sensors: Module {
         let sensors = value.sensors
         let polledKeys: Set<String>? = self.sensorsReader == nil ? Set<String>() : self.sensorsReader?.lastPolledKeys
         
-        self.popupView.usageCallback(sensors, polledKeys: polledKeys)
-        self.portalView.usageCallback(sensors)
-        self.notificationsView.usageCallback(sensors)
-        
-        let activeWidgets = self.menuBar.widgets.filter { $0.isActive }
-        self.sensorsReader?.sleepMode(state: activeWidgets.count == 1 && activeWidgets[0].type == .label)
-        
         self.stateLock.lock()
         let selectedSensor = self._selectedSensor
         let fanValueState = self._fanValueState
         let enabledKeys = self._enabledSensorKeys
         let enabledFanKeys = self._enabledFanKeys
+        let popup = self.popupView
+        let portal = self.portalView
+        let notifications = self.notificationsView
         self.stateLock.unlock()
+        
+        popup?.usageCallback(sensors, polledKeys: polledKeys)
+        portal?.usageCallback(sensors)
+        notifications?.usageCallback(sensors)
+        
+        let activeWidgets = self.menuBar.widgets.filter { $0.isActive }
+        self.sensorsReader?.sleepMode(state: activeWidgets.count == 1 && activeWidgets[0].type == .label)
         
         let useCachedEnabled = (self.sensorsReader != nil)
         let tempUnit = UnitTemperature.current

@@ -148,6 +148,10 @@ internal class SensorsReader: Reader<Sensors_List> {
         AppleSiliconSensorsReset()
     }
     
+    public override func setup() {
+        self.defaultInterval = 3
+    }
+    
     public override func stop() {
         self.cancelPendingFollowUp()
         super.stop()
