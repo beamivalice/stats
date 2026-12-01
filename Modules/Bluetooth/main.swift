@@ -86,29 +86,56 @@ public struct BLEDevice: Codable {
 
 public class Bluetooth: Module {
     private var devicesReader: DevicesReader?
-    private let popupView: Popup = Popup()
-    private let settingsView: Settings = Settings()
-    private let notificationsView: Notifications
+    private var popupView: Popup? = nil
+    private var settingsView: Settings? = nil
+    private var notificationsView: Notifications? = nil
+    private var latestActive: [BLEDevice] = []
     
     public init() {
-        self.notificationsView = Notifications(.bluetooth)
-        
-        super.init(
-            moduleType: .bluetooth,
-            popup: self.popupView,
-            settings: self.settingsView,
-            notifications: self.notificationsView
-        )
-        guard self.available else { return }
-        
+        super.init(moduleType: .bluetooth)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makeNotifications() -> NotificationsWrapper? { self.ensureNotificationsView() }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup()
+        if !self.latestActive.isEmpty {
+            view.batteryCallback(self.latestActive)
+        }
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings()
+        view.callback = { [weak self] in
+            self?.devicesReader?.read()
+        }
+        if !self.latestActive.isEmpty {
+            view.setList(self.latestActive)
+        }
+        self.settingsView = view
+        return view
+    }
+    
+    private func ensureNotificationsView() -> Notifications {
+        if let view = self.notificationsView { return view }
+        let view = Notifications(.bluetooth)
+        if !self.latestActive.isEmpty {
+            view.callback(self.latestActive)
+        }
+        self.notificationsView = view
+        return view
+    }
+    
+    public override func setupReaders() {
         self.devicesReader = DevicesReader { [weak self] value in
             self?.batteryCallback(value)
         }
-        
-        self.settingsView.callback = { [weak self] in
-            self?.devicesReader?.read()
-        }
-        
         self.setReaders([self.devicesReader])
     }
     
@@ -116,11 +143,16 @@ public class Bluetooth: Module {
         guard let value = raw, self.enabled else { return }
         
         let active = value.filter{ $0.isPaired || ($0.isConnected && !$0.batteryLevel.isEmpty) }
-        DispatchQueue.main.async(execute: {
-            self.popupView.batteryCallback(active)
-            self.settingsView.setList(active)
-            self.notificationsView.callback(active)
-        })
+        self.latestActive = active
+        self.popupView?.batteryCallback(active)
+        if self.settingsView != nil || self.notificationsView != nil || active.contains(where: { !$0.notificationThreshold.isEmpty }) {
+            DispatchQueue.main.async(execute: {
+                self.settingsView?.setList(active)
+                if self.notificationsView != nil || active.contains(where: { !$0.notificationThreshold.isEmpty }) {
+                    self.ensureNotificationsView().callback(active)
+                }
+            })
+        }
         
         var list: [Stack_t] = []
         active.forEach { (d: BLEDevice) in

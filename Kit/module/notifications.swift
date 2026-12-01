@@ -17,6 +17,7 @@ open class NotificationsWrapper: NSStackView {
     
     private var ids: [String: Bool?] = [:]
     private var streak: [String: Int] = [:]
+    private var uiLoaded: Bool = false
     
     public init(_ module: ModuleType, _ ids: [String] = []) {
         self.module = module.stringValue
@@ -32,6 +33,14 @@ open class NotificationsWrapper: NSStackView {
     required public init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+    
+    public final func ensureUI() {
+        guard !self.uiLoaded else { return }
+        self.uiLoaded = true
+        self.loadUI()
+    }
+    
+    open func loadUI() {}
     
     public func willTerminate() {
         for id in self.ids {

@@ -78,7 +78,29 @@ class Notifications: NotificationsWrapper {
         self.swapState = Store.shared.bool(key: "\(self.module)_notifications_swap_state", defaultValue: self.swapState)
         self.swap = Store.shared.int(key: "\(self.module)_notifications_swap_value", defaultValue: self.swap)
         self.swapUnit = SizeUnit.fromString(Store.shared.string(key: "\(self.module)_notifications_swap_unit", defaultValue: self.swapUnit.key))
-        
+    }
+    
+    internal static func hasConfiguredNotifications() -> Bool {
+        let m = ModuleType.RAM.stringValue
+        let keys = [
+            "\(m)_notifications_total_state",
+            "\(m)_notifications_free_state",
+            "\(m)_notifications_pressure_state",
+            "\(m)_notifications_swap_state"
+        ]
+        if keys.contains(where: { Store.shared.bool(key: $0, defaultValue: false) }) {
+            return true
+        }
+        let legacy = [
+            "\(m)_notifications_totalUsage",
+            "\(m)_notifications_free",
+            "\(m)_notifications_pressure",
+            "\(m)_notifications_swap"
+        ]
+        return legacy.contains(where: { Store.shared.exist(key: $0) })
+    }
+    
+    public override func loadUI() {
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Usage"), component: PreferencesSwitch(
                 action: self.toggleTotal, state: self.totalState, with: StepperInput(self.total, callback: self.changeTotal)

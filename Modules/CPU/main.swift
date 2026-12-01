@@ -55,11 +55,11 @@ public struct CPU_AverageLoad: Codable, RemoteType {
 }
 
 public class CPU: Module {
-    private let popupView: Popup
-    private let settingsView: Settings
-    private let portalView: Portal
-    private let notificationsView: Notifications
-    private let previewView: Preview
+    private var popupView: Popup? = nil
+    private var settingsView: Settings? = nil
+    private var portalView: Portal? = nil
+    private var notificationsView: Notifications? = nil
+    private var previewView: Preview? = nil
     
     private var loadReader: LoadReader? = nil
     private var processReader: ProcessReader? = nil
@@ -123,66 +123,109 @@ public class CPU: Module {
         self.userDefaults?.bool(forKey: "systemWidgetsUpdates_state") ?? false
     }
     
+    public override var supportsPortal: Bool { true }
+    
     public init() {
-        self.settingsView = Settings(.CPU)
-        self.popupView = Popup(.CPU)
-        self.portalView = Portal(.CPU, height: 120)
-        self.notificationsView = Notifications(.CPU)
-        self.previewView = Preview(.CPU)
-        
-        super.init(
-            moduleType: .CPU,
-            popup: self.popupView,
-            settings: self.settingsView,
-            portal: self.portalView,
-            notifications: self.notificationsView,
-            preview: self.previewView
-        )
-        guard self.available else { return }
+        super.init(moduleType: .CPU)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makePortal() -> Portal_p? { self.ensurePortalView() }
+    public override func makeNotifications() -> NotificationsWrapper? { self.ensureNotificationsView() }
+    public override func makePreview() -> PreviewWrapper? { self.ensurePreviewView() }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup(.CPU)
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.CPU)
+        view.callback = { [weak self] in
+            self?.loadReader?.read()
+        }
+        view.callbackWhenUpdateNumberOfProcesses = { [weak self] in
+            guard let self else { return }
+            self.popupView?.numberOfProcessesUpdated()
+            self.previewView?.numberOfProcessesUpdated()
+            DispatchQueue.global(qos: .background).async { [weak self] in
+                self?.processReader?.read()
+            }
+        }
+        view.setInterval = { [weak self] value in
+            self?.loadReader?.setInterval(value)
+        }
+        view.setTopInterval = { [weak self] value in
+            self?.processReader?.setInterval(value)
+        }
+        self.settingsView = view
+        return view
+    }
+    
+    private func ensurePortalView() -> Portal {
+        if let view = self.portalView { return view }
+        let view = Portal(.CPU, height: 120)
+        view.ensureLoaded()
+        if let value = self.loadReader?.value {
+            view.callback(value)
+        }
+        self.portalView = view
+        return view
+    }
+    
+    private func ensureNotificationsView() -> Notifications {
+        if let view = self.notificationsView { return view }
+        let view = Notifications(.CPU)
+        self.notificationsView = view
+        return view
+    }
+    
+    private func ensurePreviewView() -> Preview {
+        if let view = self.previewView { return view }
+        let view = Preview(.CPU)
+        if let value = self.loadReader?.value { view.loadCallback(value) }
+        if let value = self.averageLoadReader?.value { view.averageCallback(value) }
+        if let value = self.frequencyReader?.value { view.frequencyCallback(value) }
+        if let value = self.processReader?.value { view.processCallback(value) }
+        self.previewView = view
+        return view
+    }
+    
+    public override func setupReaders() {
+        _ = self.ensurePopupView()
+        if Notifications.hasConfiguredNotifications() {
+            _ = self.ensureNotificationsView()
+        }
         
         self.loadReader = LoadReader(.CPU) { [weak self] value in
             self?.loadCallback(value)
         }
         self.processReader = ProcessReader(.CPU) { [weak self] value in
-            self?.popupView.processCallback(value)
-            self?.previewView.processCallback(value)
+            self?.popupView?.processCallback(value)
+            self?.previewView?.processCallback(value)
         }
         self.averageLoadReader = AverageLoadReader(.CPU, popup: true) { [weak self] value in
-            self?.popupView.averageCallback(value)
-            self?.previewView.averageCallback(value)
+            self?.popupView?.averageCallback(value)
+            self?.previewView?.averageCallback(value)
         }
         self.temperatureReader = TemperatureReader(.CPU, popup: true) { [weak self] value in
-            self?.popupView.temperatureCallback(value)
+            self?.popupView?.temperatureCallback(value)
         }
         
         #if arch(x86_64)
         self.limitReader = LimitReader(.CPU, popup: true) { [weak self] value in
-            self?.popupView.limitCallback(value)
+            self?.popupView?.limitCallback(value)
         }
         #else
         self.frequencyReader = FrequencyReader(.CPU) { [weak self] value in
-            self?.popupView.frequencyCallback(value)
-            self?.previewView.frequencyCallback(value)
+            self?.popupView?.frequencyCallback(value)
+            self?.previewView?.frequencyCallback(value)
         }
         #endif
-        
-        self.settingsView.callback = { [weak self] in
-            self?.loadReader?.read()
-        }
-        self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
-            guard let self else { return }
-            self.popupView.numberOfProcessesUpdated()
-            self.previewView.numberOfProcessesUpdated()
-            DispatchQueue.global(qos: .background).async { [weak self] in
-                self?.processReader?.read()
-            }
-        }
-        self.settingsView.setInterval = { [weak self] value in
-            self?.loadReader?.setInterval(value)
-        }
-        self.settingsView.setTopInterval = { [weak self] value in
-            self?.processReader?.setInterval(value)
-        }
         
         self.setReaders([
             self.loadReader,
@@ -197,10 +240,10 @@ public class CPU: Module {
     private func loadCallback(_ raw: CPU_Load?) {
         guard let value = raw, self.enabled else { return }
         
-        self.popupView.loadCallback(value)
-        self.portalView.callback(value)
-        self.notificationsView.loadCallback(value)
-        self.previewView.loadCallback(value)
+        self.popupView?.loadCallback(value)
+        self.portalView?.callback(value)
+        self.notificationsView?.loadCallback(value)
+        self.previewView?.loadCallback(value)
         self.summaryCallback(value.totalUsage)
         
         self.menuBar.widgets.filter{ $0.isActive }.forEach { [self] (w: SWidget) in

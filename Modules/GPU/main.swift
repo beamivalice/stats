@@ -100,11 +100,11 @@ public class GPUs: Codable, RemoteType {
 }
 
 public class GPU: Module {
-    private let popupView: Popup
-    private let settingsView: Settings
-    private let portalView: Portal
-    private let notificationsView: Notifications
-    private let previewView: Preview
+    private var popupView: Popup? = nil
+    private var settingsView: Settings? = nil
+    private var portalView: Portal? = nil
+    private var notificationsView: Notifications? = nil
+    private var previewView: Preview? = nil
     
     private var infoReader: InfoReader? = nil
     private var processReader: ProcessReader? = nil
@@ -123,22 +123,100 @@ public class GPU: Module {
         Store.shared.string(key: "\(self.name)_textWidgetValue", defaultValue: "$usage - $fps")
     }
     
+    public override var supportsPortal: Bool { true }
+    
     public init() {
-        self.popupView = Popup(.GPU)
-        self.settingsView = Settings(.GPU)
-        self.portalView = Portal(.GPU, height: 70)
-        self.notificationsView = Notifications(.GPU)
-        self.previewView = Preview(.GPU)
-        
-        super.init(
-            moduleType: .GPU,
-            popup: self.popupView,
-            settings: self.settingsView,
-            portal: self.portalView,
-            notifications: self.notificationsView,
-            preview: self.previewView,
-        )
-        guard self.available else { return }
+        super.init(moduleType: .GPU)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makePortal() -> Portal_p? { self.ensurePortalView() }
+    public override func makeNotifications() -> NotificationsWrapper? { self.ensureNotificationsView() }
+    public override func makePreview() -> PreviewWrapper? { self.ensurePreviewView() }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup(.GPU)
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.GPU)
+        view.selectedGPUHandler = { [weak self] value in
+            self?.selectedGPU = value
+            self?.infoReader?.read()
+        }
+        view.setInterval = { [weak self] value in
+            self?.infoReader?.setInterval(value)
+        }
+        view.callback = { [weak self] in
+            self?.infoReader?.read()
+        }
+        view.callbackWhenUpdateNumberOfProcesses = { [weak self] in
+            guard let self else { return }
+            self.popupView?.numberOfProcessesUpdated()
+            self.previewView?.numberOfProcessesUpdated()
+            DispatchQueue.global(qos: .background).async { [weak self] in
+                self?.processReader?.read()
+            }
+        }
+        view.setTopInterval = { [weak self] value in
+            self?.processReader?.setInterval(value)
+        }
+        if let value = self.infoReader?.value {
+            view.setList(value)
+        }
+        self.settingsView = view
+        return view
+    }
+    
+    private func selectedGPUInfo(from gpus: GPUs?) -> GPU_Info? {
+        guard let gpus, !gpus.list.isEmpty else { return nil }
+        let activeGPUs = gpus.active()
+        guard let activeGPU = activeGPUs.first(where: { $0.state }) ?? activeGPUs.first else { return nil }
+        return activeGPUs.first { $0.model == self.selectedGPU } ?? activeGPU
+    }
+    
+    private func ensurePortalView() -> Portal {
+        if let view = self.portalView { return view }
+        let view = Portal(.GPU, height: 70)
+        view.ensureLoaded()
+        if let selected = self.selectedGPUInfo(from: self.infoReader?.value), selected.utilization != nil {
+            view.callback(selected)
+        }
+        self.portalView = view
+        return view
+    }
+    
+    private func ensureNotificationsView() -> Notifications {
+        if let view = self.notificationsView { return view }
+        let view = Notifications(.GPU)
+        self.notificationsView = view
+        return view
+    }
+    
+    private func ensurePreviewView() -> Preview {
+        if let view = self.previewView { return view }
+        let view = Preview(.GPU)
+        if let selected = self.selectedGPUInfo(from: self.infoReader?.value) {
+            view.loadCallback(selected)
+        }
+        if let list = self.processReader?.value {
+            view.processCallback(list)
+        }
+        self.previewView = view
+        return view
+    }
+    
+    public override func setupReaders() {
+        _ = self.ensurePopupView()
+        if Notifications.hasConfiguredNotifications() {
+            _ = self.ensureNotificationsView()
+        }
+        self.selectedGPU = Store.shared.string(key: "\(self.config.name)_gpu", defaultValue: self.selectedGPU)
         
         self.infoReader = InfoReader(.GPU) { [weak self] value in
             self?.infoCallback(value)
@@ -153,33 +231,10 @@ public class GPU: Module {
         }
         #if arch(arm64)
         self.processReader = ProcessReader(.GPU) { [weak self] value in
-            self?.popupView.processCallback(value)
-            self?.previewView.processCallback(value)
+            self?.popupView?.processCallback(value)
+            self?.previewView?.processCallback(value)
         }
         #endif
-        self.selectedGPU = Store.shared.string(key: "\(self.config.name)_gpu", defaultValue: self.selectedGPU)
-        
-        self.settingsView.selectedGPUHandler = { [weak self] value in
-            self?.selectedGPU = value
-            self?.infoReader?.read()
-        }
-        self.settingsView.setInterval = { [weak self] value in
-            self?.infoReader?.setInterval(value)
-        }
-        self.settingsView.callback = { [weak self] in
-            self?.infoReader?.read()
-        }
-        self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
-            guard let self else { return }
-            self.popupView.numberOfProcessesUpdated()
-            self.previewView.numberOfProcessesUpdated()
-            DispatchQueue.global(qos: .background).async { [weak self] in
-                self?.processReader?.read()
-            }
-        }
-        self.settingsView.setTopInterval = { [weak self] value in
-            self?.processReader?.setInterval(value)
-        }
         
         self.setReaders([self.infoReader, self.processReader])
     }
@@ -190,7 +245,7 @@ public class GPU: Module {
             return
         }
         
-        self.settingsView.setList(value)
+        self.settingsView?.setList(value)
         
         let activeGPUs = value.active()
         guard let activeGPU = activeGPUs.first(where: { $0.state }) ?? activeGPUs.first else {
@@ -204,10 +259,10 @@ public class GPU: Module {
         }
         self.summaryCallback(utilization)
         
-        self.popupView.loadCallback(selectedGPU)
-        self.portalView.callback(selectedGPU)
-        self.notificationsView.usageCallback(utilization)
-        self.previewView.loadCallback(selectedGPU)
+        self.popupView?.loadCallback(selectedGPU)
+        self.portalView?.callback(selectedGPU)
+        self.notificationsView?.usageCallback(utilization)
+        self.previewView?.loadCallback(selectedGPU)
         
         self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
             switch w.item {

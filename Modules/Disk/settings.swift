@@ -55,7 +55,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     
     private var list: [String] = []
     
-    private let textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
+    private lazy var textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
     
     public init(_ module: ModuleType) {
         self.title = module.stringValue
@@ -105,6 +105,12 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
             items: [],
             selected: ""
         )
+        if !self.list.isEmpty {
+            self.button?.addItems(withTitles: self.list)
+            if !self.selectedDisk.isEmpty {
+                self.button?.selectItem(withTitle: self.selectedDisk)
+            }
+        }
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Disk to show"), component: self.button!),
             PreferencesRow(localizedString("Show removable disks"), component: self.switchView(

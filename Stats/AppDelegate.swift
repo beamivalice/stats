@@ -53,6 +53,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     internal let supportRetryActivity = NSBackgroundActivityScheduler(identifier: "eu.exelban.Stats.supportRetry")
     
     internal var clickInNotification: Bool = false
+    internal var globalKeyMonitor: Any? = nil
+    internal var localKeyMonitor: Any? = nil
     
     internal var pauseState: Bool {
         Store.shared.bool(key: "pause", defaultValue: false)
@@ -81,6 +83,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             modules.reversed().forEach{ $0.mount() }
             self.modulesMounted = true
             self.showSettingsIfNoActiveWidgets()
+            self.updateKeyboardMonitors()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }
         }
         self.defaultValues()
         self.icon()
@@ -90,14 +96,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteAuthenticated), name: .remoteAuthenticated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteUpdate), name: .remoteUpdate, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handlePopupVisibility), name: .popupVisibilityChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.handleKeyboardShortcutChange), name: .popupKeyboardShortcutChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.handleKeyboardShortcutChange), name: .toggleModule, object: nil)
         
-        NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            self?.handleKeyEvent(event)
-        }
-        NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            self?.handleKeyEvent(event)
-            return event
-        }
+        self.updateKeyboardMonitors()
         
         info("Stats started in \((startingPoint.timeIntervalSinceNow * -1).rounded(toPlaces: 4)) seconds")
         self.startTS = Date()
@@ -124,6 +126,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
     
     deinit {
+        if let monitor = self.globalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let monitor = self.localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
         NotificationCenter.default.removeObserver(self)
     }
     
@@ -176,12 +184,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         self.ensureSettingsWindow().setIsVisible(true)
     }
     
+    @objc private func handleKeyboardShortcutChange() {
+        DispatchQueue.main.async {
+            self.updateKeyboardMonitors()
+        }
+    }
+    
     internal func ensureSettingsWindow() -> SettingsWindow {
         if let w = self.settingsWindow { return w }
         let w = SettingsWindow()
         w.onClose = { [weak self] in
             self?.settingsWindow = nil
+            modules.forEach { $0.releaseSettingsWindow() }
             self?.tryToShowSupportWindow(interaction: true)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }
         }
         self.settingsWindow = w
         return w

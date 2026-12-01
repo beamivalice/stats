@@ -312,6 +312,7 @@ public class FrequencyReader: Reader<CPU_Frequency> {
     
     private var channels: CFMutableDictionary? = nil
     private var subscription: IOReportSubscriptionRef? = nil
+    private var ioreportInitialized: Bool = false
     private var prev: (samples: CFDictionary, time: TimeInterval)? = nil
     
     private let isReadingQueue = DispatchQueue(label: "com.example.isReadingQueue")
@@ -339,14 +340,33 @@ public class FrequencyReader: Reader<CPU_Frequency> {
         self.eCoreCount = Double(SystemKit.shared.device.info.cpu?.eCores ?? 0)
         self.pCoreCount = Double(SystemKit.shared.device.info.cpu?.pCores ?? 0)
         self.sCoreCount = Double(SystemKit.shared.device.info.cpu?.sCores ?? 0)
+    }
+    
+    private func ensureIOReport() {
+        guard !self.ioreportInitialized else { return }
+        self.ioreportInitialized = true
         self.channels = self.getChannels()
-        var dict: Unmanaged<CFMutableDictionary>?
-        self.subscription = IOReportCreateSubscription(nil, self.channels, &dict, 0, nil)
-        dict?.release()
+        if let channels = self.channels {
+            var dict: Unmanaged<CFMutableDictionary>?
+            self.subscription = IOReportCreateSubscription(nil, channels, &dict, 0, nil)
+            dict?.release()
+        }
+    }
+    
+    public override func pause() {
+        super.pause()
+        self.prev = nil
+    }
+    
+    public override func stop() {
+        super.stop()
+        self.prev = nil
     }
     
     public override func read() {
-        guard !self.isReading, !self.eCoreFreqs.isEmpty || !self.pCoreFreqs.isEmpty || !self.sCoreFreqs.isEmpty, self.channels != nil, self.subscription != nil else { return }
+        guard !self.isReading, !self.eCoreFreqs.isEmpty || !self.pCoreFreqs.isEmpty || !self.sCoreFreqs.isEmpty else { return }
+        self.ensureIOReport()
+        guard self.channels != nil, self.subscription != nil else { return }
         self.isReading = true
         let minECoreFreq = Double(self.eCoreFreqs.min() ?? 0)
         let minPCoreFreq = Double(self.pCoreFreqs.min() ?? 0)

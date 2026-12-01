@@ -70,10 +70,10 @@ struct UPS_Usage: Codable {
 }
 
 public class Battery: Module {
-    private let popupView: Popup
-    private let settingsView: Settings
-    private let portalView: Portal
-    private let notificationsView: Notifications
+    private var popupView: Popup? = nil
+    private var settingsView: Settings? = nil
+    private var portalView: Portal? = nil
+    private var notificationsView: Notifications? = nil
     
     private var usageReader: UsageReader? = nil
     private var processReader: ProcessReader? = nil
@@ -85,39 +85,72 @@ public class Battery: Module {
         Store.shared.string(key: "\(self.name)_timeFormat", defaultValue: "short")
     }
     
+    public override var supportsPortal: Bool { true }
+    
     public init() {
-        self.settingsView = Settings(.battery)
-        self.popupView = Popup(.battery)
-        self.portalView = Portal(.battery, height: 70)
-        self.notificationsView = Notifications(.battery)
-        
-        super.init(
-            moduleType: .battery,
-            popup: self.popupView,
-            settings: self.settingsView,
-            portal: self.portalView,
-            notifications: self.notificationsView
-        )
-        guard self.available else { return }
+        super.init(moduleType: .battery)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makePortal() -> Portal_p? { self.ensurePortalView() }
+    public override func makeNotifications() -> NotificationsWrapper? { self.ensureNotificationsView() }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup(.battery)
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.battery)
+        view.callback = { [weak self] in
+            DispatchQueue.global(qos: .background).async {
+                self?.usageReader?.read()
+            }
+        }
+        view.callbackWhenUpdateNumberOfProcesses = { [weak self] in
+            self?.popupView?.numberOfProcessesUpdated()
+            DispatchQueue.global(qos: .background).async {
+                self?.processReader?.read()
+            }
+        }
+        self.settingsView = view
+        return view
+    }
+    
+    private func ensurePortalView() -> Portal {
+        if let view = self.portalView { return view }
+        let view = Portal(.battery, height: 70)
+        view.ensureLoaded()
+        if let value = self.usageReader?.value {
+            view.loadCallback(value)
+        }
+        self.portalView = view
+        return view
+    }
+    
+    private func ensureNotificationsView() -> Notifications {
+        if let view = self.notificationsView { return view }
+        let view = Notifications(.battery)
+        self.notificationsView = view
+        return view
+    }
+    
+    public override func setupReaders() {
+        _ = self.ensurePopupView()
+        if Notifications.hasConfiguredNotifications() {
+            _ = self.ensureNotificationsView()
+        }
         
         self.usageReader = UsageReader(.battery) { [weak self] value in
             self?.usageCallback(value)
         }
         self.processReader = ProcessReader(.battery) { [weak self] value in
             if let list = value {
-                self?.popupView.processCallback(list)
-            }
-        }
-        
-        self.settingsView.callback = { [weak self] in
-            DispatchQueue.global(qos: .background).async {
-                self?.usageReader?.read()
-            }
-        }
-        self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
-            self?.popupView.numberOfProcessesUpdated()
-            DispatchQueue.global(qos: .background).async {
-                self?.processReader?.read()
+                self?.popupView?.processCallback(list)
             }
         }
         
@@ -125,8 +158,8 @@ public class Battery: Module {
     }
     
     public override func willTerminate() {
-        guard self.isAvailable() else { return }
-        self.notificationsView.willTerminate()
+        guard self.available else { return }
+        self.notificationsView?.willTerminate()
     }
     
     public override func isAvailable() -> Bool {
@@ -138,9 +171,9 @@ public class Battery: Module {
     private func usageCallback(_ raw: Battery_Usage?) {
         guard let value = raw, self.enabled else { return }
         
-        self.popupView.usageCallback(value)
-        self.portalView.loadCallback(value)
-        self.notificationsView.usageCallback(value)
+        self.popupView?.usageCallback(value)
+        self.portalView?.loadCallback(value)
+        self.notificationsView?.usageCallback(value)
         self.summaryCallback(value.level)
         
         self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in

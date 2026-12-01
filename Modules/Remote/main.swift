@@ -166,49 +166,75 @@ public struct RemoteHostBucket: Codable {
 }
 
 public class Remote: Module {
-    private let settingsView: Settings
-    private let popupView: Popup
+    private var settingsView: Settings? = nil
+    private var popupView: Popup? = nil
     private var dataReader: DataReader?
     
     public init() {
-        self.settingsView = Settings(.remote)
-        self.popupView = Popup(.remote)
-        
-        super.init(
-            moduleType: .remote,
-            popup: self.popupView,
-            settings: self.settingsView,
-        )
-        
-        self.dataReader = DataReader(.remote) { [weak self] snapshot in
-            self?.callback(snapshot)
-        }
-        
-        self.settingsView.toggleCallback = { [weak self] in
-            guard let self else { return }
-            self.callback(self.dataReader?.value)
-        }
-        self.popupView.loadCallback = { [weak self] in self?.dataReader?.loadDetails(refreshGroups: true) }
-        self.settingsView.loadCallback = { [weak self] in self?.dataReader?.loadDetails(refreshGroups: true) }
-        
+        super.init(moduleType: .remote)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteState), name: .remoteState, object: nil)
-        
-        self.setReaders([self.dataReader])
     }
     
     deinit {
         NotificationCenter.default.removeObserver(self, name: .remoteState, object: nil)
     }
     
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    
+    @discardableResult
+    private func ensureDataReader() -> DataReader {
+        if let reader = self.dataReader { return reader }
+        let reader = DataReader(.remote) { [weak self] snapshot in
+            self?.callback(snapshot)
+        }
+        self.dataReader = reader
+        self.setReaders([reader])
+        return reader
+    }
+    
+    public override func setupReaders() {
+        _ = self.ensureDataReader()
+    }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup(.remote)
+        view.loadCallback = { [weak self] in self?.ensureDataReader().loadDetails(refreshGroups: true) }
+        if let snapshot = self.dataReader?.value,
+           self.dataReader?.detailsLoaded == true || (snapshot.machines.isEmpty && snapshot.hosts.isEmpty) {
+            view.callback(snapshot)
+        }
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.remote)
+        view.toggleCallback = { [weak self] in
+            guard let self else { return }
+            self.callback(self.dataReader?.value)
+        }
+        view.loadCallback = { [weak self] in self?.ensureDataReader().loadDetails(refreshGroups: true) }
+        if let snapshot = self.dataReader?.value {
+            view.update(snapshot)
+        }
+        self.settingsView = view
+        return view
+    }
+    
     @objc private func handleRemoteState(_ notification: Notification) {
         guard let auth = notification.userInfo?["auth"] as? Bool else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.popupView.authorizationStatus(auth)
+            self.popupView?.authorizationStatus(auth)
             if auth {
-                self.dataReader?.read()
-            } else {
-                self.dataReader?.signOut()
+                if self.enabled {
+                    self.ensureDataReader().read()
+                }
+            } else if let reader = self.dataReader {
+                reader.signOut()
                 self.callback(RemoteSnapshot(machines: [], hosts: [], groups: []))
             }
         }
@@ -216,10 +242,10 @@ public class Remote: Module {
     
     private func callback(_ snapshot: RemoteSnapshot?) {
         guard let snapshot, self.dataReader != nil else { return }
-        self.settingsView.update(snapshot)
+        self.settingsView?.update(snapshot)
         guard self.enabled else { return }
         if self.dataReader?.detailsLoaded == true || (snapshot.machines.isEmpty && snapshot.hosts.isEmpty) {
-            self.popupView.callback(snapshot)
+            self.popupView?.callback(snapshot)
         }
         
         self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in

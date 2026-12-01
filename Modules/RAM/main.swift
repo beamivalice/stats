@@ -57,11 +57,11 @@ public struct Pressure: Codable {
 }
 
 public class RAM: Module {
-    private let popupView: Popup
-    private let settingsView: Settings
-    private let portalView: Portal
-    private let notificationsView: Notifications
-    private let previewView: Preview
+    private var popupView: Popup? = nil
+    private var settingsView: Settings? = nil
+    private var portalView: Portal? = nil
+    private var notificationsView: Notifications? = nil
+    private var previewView: Preview? = nil
     
     private var usageReader: UsageReader? = nil
     private var processReader: ProcessReader? = nil
@@ -102,32 +102,80 @@ public class RAM: Module {
         self.userDefaults?.bool(forKey: "systemWidgetsUpdates_state") ?? false
     }
     
+    public override var supportsPortal: Bool { true }
+    
     public init() {
-        self.settingsView = Settings(.RAM)
-        self.popupView = Popup(.RAM)
-        self.portalView = Portal(.RAM, height: 80)
-        self.notificationsView = Notifications(.RAM)
-        self.previewView = Preview(.RAM)
-        
-        super.init(
-            moduleType: .RAM,
-            popup: self.popupView,
-            settings: self.settingsView,
-            portal: self.portalView,
-            notifications: self.notificationsView,
-            preview: self.previewView
-        )
-        guard self.available else { return }
-        
-        self.settingsView.callback = { [weak self] in
+        super.init(moduleType: .RAM)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makePortal() -> Portal_p? { self.ensurePortalView() }
+    public override func makeNotifications() -> NotificationsWrapper? { self.ensureNotificationsView() }
+    public override func makePreview() -> PreviewWrapper? { self.ensurePreviewView() }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup(.RAM)
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.RAM)
+        view.callback = { [weak self] in
             self?.usageReader?.read()
         }
-        self.settingsView.setInterval = { [weak self] value in
+        view.setInterval = { [weak self] value in
             self?.processReader?.read()
             self?.usageReader?.setInterval(value)
         }
-        self.settingsView.setTopInterval = { [weak self] value in
+        view.setTopInterval = { [weak self] value in
             self?.processReader?.setInterval(value)
+        }
+        view.callbackWhenUpdateNumberOfProcesses = { [weak self] in
+            self?.popupView?.numberOfProcessesUpdated()
+            self?.previewView?.numberOfProcessesUpdated()
+            DispatchQueue.global(qos: .background).async {
+                self?.processReader?.read()
+            }
+        }
+        self.settingsView = view
+        return view
+    }
+    
+    private func ensurePortalView() -> Portal {
+        if let view = self.portalView { return view }
+        let view = Portal(.RAM, height: 80)
+        view.ensureLoaded()
+        if let value = self.usageReader?.value {
+            view.callback(value)
+        }
+        self.portalView = view
+        return view
+    }
+    
+    private func ensureNotificationsView() -> Notifications {
+        if let view = self.notificationsView { return view }
+        let view = Notifications(.RAM)
+        self.notificationsView = view
+        return view
+    }
+    
+    private func ensurePreviewView() -> Preview {
+        if let view = self.previewView { return view }
+        let view = Preview(.RAM)
+        if let value = self.usageReader?.value { view.loadCallback(value) }
+        if let list = self.processReader?.value { view.processCallback(list) }
+        self.previewView = view
+        return view
+    }
+    
+    public override func setupReaders() {
+        _ = self.ensurePopupView()
+        if Notifications.hasConfiguredNotifications() {
+            _ = self.ensureNotificationsView()
         }
         
         self.usageReader = UsageReader(.RAM) { [weak self] value in
@@ -135,16 +183,8 @@ public class RAM: Module {
         }
         self.processReader = ProcessReader(.RAM) { [weak self] value in
             if let list = value {
-                self?.popupView.processCallback(list)
-                self?.previewView.processCallback(list)
-            }
-        }
-        
-        self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
-            self?.popupView.numberOfProcessesUpdated()
-            self?.previewView.numberOfProcessesUpdated()
-            DispatchQueue.global(qos: .background).async {
-                self?.processReader?.read()
+                self?.popupView?.processCallback(list)
+                self?.previewView?.processCallback(list)
             }
         }
         
@@ -154,10 +194,10 @@ public class RAM: Module {
     private func loadCallback(_ raw: RAM_Usage?) {
         guard let value = raw, self.enabled else { return }
         
-        self.popupView.loadCallback(value)
-        self.portalView.callback(value)
-        self.notificationsView.loadCallback(value)
-        self.previewView.loadCallback(value)
+        self.popupView?.loadCallback(value)
+        self.portalView?.callback(value)
+        self.notificationsView?.loadCallback(value)
+        self.previewView?.loadCallback(value)
         self.summaryCallback(value.usage)
         
         let total: Double = value.total == 0 ? 1 : value.total

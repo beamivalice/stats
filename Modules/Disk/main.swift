@@ -205,11 +205,11 @@ public struct Disk_process: Process_p, Codable {
 }
 
 public class Disk: Module {
-    private let popupView: Popup = Popup(.disk)
-    private let settingsView: Settings = Settings(.disk)
-    private let portalView: Portal = Portal(.disk, height: 120)
-    private let notificationsView: Notifications = Notifications(.disk)
-    private let previewView: Preview = Preview(.disk)
+    private var popupView: Popup? = nil
+    private var settingsView: Settings? = nil
+    private var portalView: Portal? = nil
+    private var notificationsView: Notifications? = nil
+    private var previewView: Preview? = nil
     
     private var capacityReader: CapacityReader?
     private var activityReader: ActivityReader?
@@ -230,16 +230,96 @@ public class Disk: Module {
         SColor.fromString(Store.shared.string(key: "\(self.name)_mainColor", defaultValue: SColor.secondBlue.key)).additional as! NSColor
     }
     
+    public override var supportsPortal: Bool { true }
+    
     public init() {
-        super.init(
-            moduleType: .disk,
-            popup: self.popupView,
-            settings: self.settingsView,
-            portal: self.portalView,
-            notifications: self.notificationsView,
-            preview: self.previewView
-        )
-        guard self.available else { return }
+        super.init(moduleType: .disk)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makePortal() -> Portal_p? { self.ensurePortalView() }
+    public override func makeNotifications() -> NotificationsWrapper? { self.ensureNotificationsView() }
+    public override func makePreview() -> PreviewWrapper? { self.ensurePreviewView() }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup(.disk)
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.disk)
+        view.selectedDiskHandler = { [weak self] value in
+            self?.selectedDisk = value
+            self?.capacityReader?.read()
+        }
+        view.callback = { [weak self] in
+            self?.capacityReader?.read()
+            self?.smartReader?.read()
+        }
+        view.setInterval = { [weak self] value in
+            self?.capacityReader?.setInterval(value)
+        }
+        view.setSMARTInterval = { [weak self] value in
+            self?.smartReader?.setInterval(value)
+        }
+        view.callbackWhenUpdateNumberOfProcesses = { [weak self] in
+            self?.popupView?.numberOfProcessesUpdated()
+            self?.previewView?.numberOfProcessesUpdated()
+            DispatchQueue.global(qos: .background).async {
+                self?.processReader?.read()
+            }
+        }
+        if let value = self.capacityReader?.value {
+            view.setList(value)
+        }
+        self.settingsView = view
+        return view
+    }
+    
+    private func ensurePortalView() -> Portal {
+        if let view = self.portalView { return view }
+        let view = Portal(.disk, height: 120)
+        view.ensureLoaded()
+        if let disks = self.capacityReader?.value,
+           let d = disks.first(where: { $0.mediaName == self.selectedDisk }) ?? disks.first(where: { $0.root }) {
+            view.utilizationCallback(d)
+        }
+        if let disks = self.activityReader?.value,
+           let d = disks.first(where: { $0.mediaName == self.selectedDisk }) ?? disks.first(where: { $0.root }) {
+            view.activityCallback(d)
+        }
+        self.portalView = view
+        return view
+    }
+    
+    private func ensureNotificationsView() -> Notifications {
+        if let view = self.notificationsView { return view }
+        let view = Notifications(.disk)
+        self.notificationsView = view
+        return view
+    }
+    
+    private func ensurePreviewView() -> Preview {
+        if let view = self.previewView { return view }
+        let view = Preview(.disk)
+        if let value = self.capacityReader?.value { view.capacityCallback(value) }
+        if let value = self.activityReader?.value { view.activityCallback(value) }
+        if let value = self.smartReader?.value { view.smartCallback(value) }
+        if let list = self.processReader?.value { view.processCallback(list) }
+        self.previewView = view
+        return view
+    }
+    
+    public override func setupReaders() {
+        _ = self.ensurePopupView()
+        if Notifications.hasConfiguredNotifications() {
+            _ = self.ensureNotificationsView()
+        }
+        self.selectedDisk = Store.shared.string(key: "\(ModuleType.disk.stringValue)_disk", defaultValue: self.selectedDisk)
         
         self.capacityReader = CapacityReader(.disk) { [weak self] value in
             if let value {
@@ -253,37 +333,13 @@ public class Disk: Module {
         }
         self.processReader = ProcessReader(.disk) { [weak self] value in
             if let list = value {
-                self?.popupView.processCallback(list)
-                self?.previewView.processCallback(list)
+                self?.popupView?.processCallback(list)
+                self?.previewView?.processCallback(list)
             }
         }
         self.smartReader = SMARTReader(.disk) { [weak self] value in
             if let value {
                 self?.SMARTCallback(value)
-            }
-        }
-        
-        self.selectedDisk = Store.shared.string(key: "\(ModuleType.disk.stringValue)_disk", defaultValue: self.selectedDisk)
-        
-        self.settingsView.selectedDiskHandler = { [weak self] value in
-            self?.selectedDisk = value
-            self?.capacityReader?.read()
-        }
-        self.settingsView.callback = { [weak self] in
-            self?.capacityReader?.read()
-            self?.smartReader?.read()
-        }
-        self.settingsView.setInterval = { [weak self] value in
-            self?.capacityReader?.setInterval(value)
-        }
-        self.settingsView.setSMARTInterval = { [weak self] value in
-            self?.smartReader?.setInterval(value)
-        }
-        self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
-            self?.popupView.numberOfProcessesUpdated()
-            self?.previewView.numberOfProcessesUpdated()
-            DispatchQueue.global(qos: .background).async {
-                self?.processReader?.read()
             }
         }
         
@@ -294,19 +350,21 @@ public class Disk: Module {
         guard self.enabled else { return }
         
         let mainDisk = value.first(where: { $0.mediaName == self.selectedDisk }) ?? value.first(where: { $0.root })
-        DispatchQueue.main.async(execute: {
-            self.popupView.capacityCallback(value, mainDiskID: mainDisk?.uuid)
-            self.previewView.capacityCallback(value)
-        })
-        self.settingsView.setList(value)
+        self.popupView?.capacityCallback(value, mainDiskID: mainDisk?.uuid)
+        if let preview = self.previewView {
+            DispatchQueue.main.async(execute: {
+                preview.capacityCallback(value)
+            })
+        }
+        self.settingsView?.setList(value)
         
         guard let d = mainDisk else {
             self.summaryCallback(nil)
             return
         }
         
-        self.portalView.utilizationCallback(d)
-        self.notificationsView.utilizationCallback(d.percentage)
+        self.portalView?.utilizationCallback(d)
+        self.notificationsView?.utilizationCallback(d.percentage)
         self.summaryCallback(d.size > 0 ? d.percentage : nil)
         
         self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
@@ -366,16 +424,18 @@ public class Disk: Module {
     private func activityCallback(_ value: Disks) {
         guard self.enabled else { return }
         
-        DispatchQueue.main.async(execute: {
-            self.popupView.activityCallback(value)
-            self.previewView.activityCallback(value)
-        })
+        self.popupView?.activityCallback(value)
+        if let preview = self.previewView {
+            DispatchQueue.main.async(execute: {
+                preview.activityCallback(value)
+            })
+        }
         
         guard let d = value.first(where: { $0.mediaName == self.selectedDisk }) ?? value.first(where: { $0.root }) else {
             return
         }
         
-        self.portalView.activityCallback(d)
+        self.portalView?.activityCallback(d)
         
         self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
             switch w.item {
@@ -384,7 +444,12 @@ public class Disk: Module {
             case let widget as NetworkChart:
                 widget.setValue(upload: Double(d.activity.write), download: Double(d.activity.read))
                 if self.capacityReader?.interval != 1 {
-                    self.settingsView.setUpdateInterval(value: 1)
+                    if let settings = self.settingsView {
+                        settings.setUpdateInterval(value: 1)
+                    } else {
+                        Store.shared.set(key: "\(self.name)_updateInterval", value: 1)
+                        self.capacityReader?.setInterval(1)
+                    }
                 }
             default: break
             }
@@ -394,9 +459,7 @@ public class Disk: Module {
     private func SMARTCallback(_ value: Disks) {
         guard self.enabled else { return }
         
-        DispatchQueue.main.async(execute: {
-            self.popupView.smartCallback(value)
-        })
-        self.previewView.smartCallback(value)
+        self.popupView?.smartCallback(value)
+        self.previewView?.smartCallback(value)
     }
 }

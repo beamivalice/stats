@@ -29,12 +29,16 @@ public enum widget_t: String {
     case text = "text"
     case icon = "icon"
     
-    public func new(module: String, config: NSDictionary, defaultWidget: widget_t, icon: NSImage? = nil) -> SWidget? {
-        guard let widgetConfig: NSDictionary = config[self.rawValue] as? NSDictionary else { return nil }
+    public func new(module: String, config: NSDictionary, defaultWidget: widget_t, icon: @autoclosure @escaping () -> NSImage? = nil) -> SWidget? {
+        guard self != .unknown, let widgetConfig: NSDictionary = config[self.rawValue] as? NSDictionary else { return nil }
         
-        guard let item = self.newView(module: module, config: widgetConfig, icon: icon, preview: false) else { return nil }
-        
-        return SWidget(self, defaultWidget: defaultWidget, module: module, item: item, image: self.previewImage(module: module, config: widgetConfig, icon: icon))
+        return SWidget(
+            self,
+            defaultWidget: defaultWidget,
+            module: module,
+            itemProvider: { self.newView(module: module, config: widgetConfig, icon: icon(), preview: false)! },
+            image: self.previewImage(module: module, config: widgetConfig, icon: icon())
+        )
     }
     
     private func newView(module: String, config widgetConfig: NSDictionary, icon: NSImage?, preview: Bool) -> widget_p? {
@@ -229,7 +233,59 @@ public class SWidget {
     public let defaultWidget: widget_t
     public let module: String
     public private(set) lazy var image: NSImage = self.imageProvider()
-    public var item: widget_p
+    
+    private let itemLock = NSLock()
+    private var _item: widget_p? = nil
+    private let itemProvider: (() -> widget_p)?
+    
+    internal var loadedItem: widget_p? {
+        self.itemLock.lock()
+        defer { self.itemLock.unlock() }
+        return self._item
+    }
+    
+    public var item: widget_p {
+        get {
+            self.itemLock.lock()
+            if let existing = self._item {
+                self.itemLock.unlock()
+                return existing
+            }
+            self.itemLock.unlock()
+            
+            let build: () -> widget_p = {
+                self.itemLock.lock()
+                if let existing = self._item {
+                    self.itemLock.unlock()
+                    return existing
+                }
+                self.itemLock.unlock()
+                
+                let created = self.itemProvider!()
+                self.configureItem(created)
+                
+                self.itemLock.lock()
+                if let existing = self._item {
+                    self.itemLock.unlock()
+                    return existing
+                }
+                self._item = created
+                self.itemLock.unlock()
+                return created
+            }
+            
+            if Thread.isMainThread {
+                return build()
+            }
+            return DispatchQueue.main.sync(execute: build)
+        }
+        set {
+            self.configureItem(newValue)
+            self.itemLock.lock()
+            self._item = newValue
+            self.itemLock.unlock()
+        }
+    }
     
     public var isActive: Bool {
         get { self.list.contains{ $0 == self.type } }
@@ -277,29 +333,56 @@ public class SWidget {
     
     private let imageProvider: () -> NSImage
     private var menuBarItem: NSStatusItem? = nil
-    private var originX: CGFloat
+    private var originX: CGFloat = 0
     
     public init(_ type: widget_t, defaultWidget: widget_t, module: String, item: widget_p, image: @autoclosure @escaping () -> NSImage) {
         self.type = type
         self.module = module
         self.listKey = "\(module)_widget"
-        self.item = item
+        self._item = item
+        self.itemProvider = nil
         self.defaultWidget = defaultWidget
         self.imageProvider = image
-        self.originX = item.frame.origin.x
         
-        self.item.widthHandler = { [weak self] in
+        self.configureItem(item)
+    }
+    
+    internal init(_ type: widget_t, defaultWidget: widget_t, module: String, itemProvider: @escaping () -> widget_p, image: @autoclosure @escaping () -> NSImage) {
+        self.type = type
+        self.module = module
+        self.listKey = "\(module)_widget"
+        self._item = nil
+        self.itemProvider = itemProvider
+        self.defaultWidget = defaultWidget
+        self.imageProvider = image
+    }
+    
+    private func configureItem(_ item: widget_p) {
+        self.originX = item.frame.origin.x
+        item.widthHandler = { [weak self] in
             self?.sizeCallback?()
-            if let s = self, let item = s.menuBarItem, let width: CGFloat = self?.item.frame.width, item.length != width {
-                item.length = width
+            if let s = self, let menuBarItem = s.menuBarItem, let width = s.loadedItem?.frame.width, menuBarItem.length != width {
+                menuBarItem.length = width
             }
         }
-        self.item.identifier = NSUserInterfaceItemIdentifier(self.type.rawValue)
+        item.identifier = NSUserInterfaceItemIdentifier(self.type.rawValue)
+    }
+    
+    internal func releaseItemIfInactive() {
+        guard !self.isActive, self.menuBarItem == nil, self.itemProvider != nil else { return }
+        self.itemLock.lock()
+        let old = self._item
+        self._item = nil
+        self.itemLock.unlock()
+        old?.removeFromSuperview()
     }
     
     // show item in the menu bar
     public func enable() {
         guard self.isActive else { return }
+        if Thread.isMainThread {
+            _ = self.item
+        }
         self.toggleCallback?(self.type, true)
         debug("widget \(self.type.rawValue) enabled", log: self.log)
     }
@@ -336,15 +419,16 @@ public class SWidget {
         if state {
             DispatchQueue.main.async(execute: {
                 guard self.menuBarItem == nil else { return }
+                let itemView = self.item
                 restoreNSStatusItemPosition(id: "\(self.module)_\(self.type.rawValue)")
-                self.menuBarItem = NSStatusBar.system.statusItem(withLength: self.item.frame.width)
+                self.menuBarItem = NSStatusBar.system.statusItem(withLength: itemView.frame.width)
                 DispatchQueue.main.async(execute: {
                     self.menuBarItem?.autosaveName = "\(self.module)_\(self.type.rawValue)"
                 })
-                if self.item.frame.origin.x != self.originX {
-                    self.item.setFrameOrigin(NSPoint(x: self.originX, y: self.item.frame.origin.y))
+                if itemView.frame.origin.x != self.originX {
+                    itemView.setFrameOrigin(NSPoint(x: self.originX, y: itemView.frame.origin.y))
                 }
-                self.menuBarItem?.button?.addSubview(self.item)
+                self.menuBarItem?.button?.addSubview(itemView)
                 self.menuBarItem?.button?.image = NSImage()
                 self.menuBarItem?.button?.toolTip = "\(localizedString(self.module)): \(self.type.name())"
                 
@@ -359,12 +443,14 @@ public class SWidget {
         } else {
             let preservePosition = self.keepMenuBarPosition || Store.shared.bool(key: "CombinedModules", defaultValue: false)
             DispatchQueue.main.async(execute: {
-                guard let item = self.menuBarItem else { return }
-                if preservePosition {
-                    saveNSStatusItemPosition(id: "\(self.module)_\(self.type.rawValue)")
+                if let item = self.menuBarItem {
+                    if preservePosition {
+                        saveNSStatusItemPosition(id: "\(self.module)_\(self.type.rawValue)")
+                    }
+                    NSStatusBar.system.removeStatusItem(item)
+                    self.menuBarItem = nil
                 }
-                NSStatusBar.system.removeStatusItem(item)
-                self.menuBarItem = nil
+                self.releaseItemIfInactive()
             })
         }
     }
@@ -393,7 +479,14 @@ public class MenuBar {
         Store.shared.bool(key: "CombinedModules", defaultValue: false)
     }
     
-    public var view: MenuBarView = MenuBarView()
+    private var _view: MenuBarView? = nil
+    public var view: MenuBarView {
+        if let v = self._view { return v }
+        let v = MenuBarView()
+        v.identifier = NSUserInterfaceItemIdentifier(rawValue: self.moduleName)
+        self._view = v
+        return v
+    }
     public var oneView: Bool = false
     public var activeWidgets: [SWidget] {
         self.widgets.filter({ $0.isActive })
@@ -418,12 +511,9 @@ public class MenuBar {
         self.moduleName = moduleName
         self.queue = DispatchQueue(label: "eu.exelban.Stats.MenuBar.\(moduleName)")
         self.oneView = Store.shared.bool(key: "\(self.moduleName)_oneView", defaultValue: self.oneView)
-        self.view.identifier = NSUserInterfaceItemIdentifier(rawValue: moduleName)
         
         if self.combinedModules {
             self.oneView = true
-        } else {
-            self.setupMenuBarItem(self.oneView)
         }
         
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForOneView), name: .toggleOneView, object: nil)
@@ -448,10 +538,11 @@ public class MenuBar {
                     })
                 } else {
                     DispatchQueue.main.async(execute: {
-                        s.view.removeWidget(type: type)
+                        s._view?.removeWidget(type: type)
+                        widget.releaseItemIfInactive()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             s.recalculateWidth()
-                            s.view.recalculate(s.sortedWidgets)
+                            s._view?.recalculate(s.sortedWidgets)
                         }
                     })
                 }
@@ -566,7 +657,7 @@ public class MenuBar {
         guard let name = notification.userInfo?["module"] as? String, name == self.moduleName else {
             return
         }
-        self.view.recalculate(self.sortedWidgets)
+        self._view?.recalculate(self.sortedWidgets)
     }
 }
 

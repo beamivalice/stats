@@ -11,22 +11,61 @@
 
 import Cocoa
 
+public extension Notification.Name {
+    static let popupKeyboardShortcutChanged = Notification.Name("popupKeyboardShortcutChanged")
+}
+
 public final class PopupCache<T> {
-    public var value: T?
-    public var initialized: Bool = false
+    private let lock = NSLock()
+    private var _value: T?
+    private var _initialized: Bool = false
+    
+    public var value: T? {
+        get {
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return self._value
+        }
+        set {
+            self.lock.lock()
+            self._value = newValue
+            self.lock.unlock()
+        }
+    }
+    
+    public var initialized: Bool {
+        get {
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return self._initialized
+        }
+        set {
+            self.lock.lock()
+            self._initialized = newValue
+            self.lock.unlock()
+        }
+    }
     
     public init() {}
     
     public func apply(_ value: T, visible: Bool, render: (T) -> Void) {
-        self.value = value
-        if visible || !self.initialized {
+        self.lock.lock()
+        self._value = value
+        let shouldRender = visible || !self._initialized
+        if shouldRender {
+            self._initialized = true
+        }
+        self.lock.unlock()
+        if shouldRender {
             render(value)
-            self.initialized = true
         }
     }
     
     public func replay(render: (T) -> Void) {
-        if let v = self.value { render(v) }
+        self.lock.lock()
+        let v = self._value
+        self.lock.unlock()
+        if let v { render(v) }
     }
 }
 
@@ -43,7 +82,20 @@ public protocol Popup_p: NSView {
 
 open class PopupWrapper: NSStackView, Popup_p {
     public var title: String
-    public var contentLoaded: Bool = false
+    private let contentLock = NSLock()
+    private var _contentLoaded: Bool = false
+    public var contentLoaded: Bool {
+        get {
+            self.contentLock.lock()
+            defer { self.contentLock.unlock() }
+            return self._contentLoaded
+        }
+        set {
+            self.contentLock.lock()
+            self._contentLoaded = newValue
+            self.contentLock.unlock()
+        }
+    }
     public var keyboardShortcut: [UInt16] = []
     open var sizeCallback: ((NSSize) -> Void)? = nil
     
@@ -60,8 +112,13 @@ open class PopupWrapper: NSStackView, Popup_p {
     
     // build popup content before measuring the window
     public final func prepareForDisplay() {
-        guard !self.contentLoaded else { return }
-        self.contentLoaded = true
+        self.contentLock.lock()
+        if self._contentLoaded {
+            self.contentLock.unlock()
+            return
+        }
+        self._contentLoaded = true
+        self.contentLock.unlock()
         self.loadContent()
         self.layoutSubtreeIfNeeded()
         self.appear()
@@ -70,8 +127,13 @@ open class PopupWrapper: NSStackView, Popup_p {
     
     // release popup controls while keeping cached readings
     public final func releaseContent() {
-        guard self.contentLoaded else { return }
-        self.contentLoaded = false
+        self.contentLock.lock()
+        if !self._contentLoaded {
+            self.contentLock.unlock()
+            return
+        }
+        self._contentLoaded = false
+        self.contentLock.unlock()
         self.arrangedSubviews.forEach { self.removeArrangedSubview($0) }
         self.subviews.forEach { $0.removeFromSuperview() }
         self.unloadContent()
@@ -87,6 +149,7 @@ open class PopupWrapper: NSStackView, Popup_p {
     open func setKeyboardShortcut(_ binding: [UInt16]) {
         self.keyboardShortcut = binding
         Store.shared.set(key: "\(self.title)_popup_keyboardShortcut", value: binding)
+        NotificationCenter.default.post(name: .popupKeyboardShortcutChanged, object: nil, userInfo: ["module": self.title])
     }
     
     public func resizeToFitContent() {
@@ -109,11 +172,13 @@ open class PopupWrapper: NSStackView, Popup_p {
     }
     
     public func apply<T>(_ value: T, to cache: PopupCache<T>, render: @escaping (T) -> Void) {
+        self.contentLock.lock()
+        cache.value = value
+        let loaded = self._contentLoaded
+        self.contentLock.unlock()
+        guard loaded else { return }
         DispatchQueue.main.async {
-            if !self.contentLoaded {
-                cache.value = value
-                return
-            }
+            guard self.contentLoaded else { return }
             cache.apply(value, visible: self.window?.isVisible ?? false, render: render)
         }
     }
