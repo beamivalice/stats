@@ -243,15 +243,21 @@ internal class Popup: PopupWrapper {
         self.updateDashboardActivity()
         
         let drives = value.array.filter { $0.uuid != mainDiskID && $0.popupState }
+        // a fitting-size pass is a full Auto Layout solve; it only matters when rows are added or removed
+        // (drive rows resize the popup themselves when their own content changes)
+        var structureChanged = disks.isHidden != drives.isEmpty || self.lastList != value.array.compactMap{ $0.uuid }
         disks.isHidden = drives.isEmpty
         defer {
-            self.resizeToFitContent()
+            if structureChanged {
+                self.resizeToFitContent()
+            }
             self.lastList = value.array.compactMap{ $0.uuid }
         }
         
         self.diskViews.forEach { (v: DiskView) in
             if !drives.contains(where: { $0.uuid == v.uuid }) {
                 v.removeFromSuperview()
+                structureChanged = true
             }
         }
         drives.forEach { (drive: drive) in
@@ -270,6 +276,7 @@ internal class Popup: PopupWrapper {
                     view.updateStats(stats: activity.activity)
                 }
                 disks.addArrangedSubview(view)
+                structureChanged = true
                 if let smart = self.smartValues[drive.uuid] {
                     view.updateSMART(smart)
                 }
