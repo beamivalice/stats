@@ -109,6 +109,8 @@ open class Module {
     private let log: NextLog
     private var readers: [Reader_p] = []
     private var popupVisible = false
+    private var popupReleaseWork: DispatchWorkItem?
+    public var isPopupVisible: Bool { self.popupVisible }
     private var settingsVisible = false
     
     public var summaryCallback: ((ModuleType, Double?) -> Void)? = nil
@@ -287,6 +289,23 @@ open class Module {
     private func popupVisibilityCallback(_ state: Bool) {
         self.popupVisible = state
         self.updateReaderVisibility()
+        
+        // A hidden panel keeps its window backing store and layer tree (a few MB per popup) for the rest of the
+        // session; drop it once it has stayed closed for a while. It is rebuilt on the next open.
+        self.popupReleaseWork?.cancel()
+        self.popupReleaseWork = nil
+        guard !state else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let popup = self.popup, !popup.isVisible else { return }
+            popup.close()
+            self.popup = nil
+            // popup content is freed on close, but malloc keeps the emptied pages; hand them back to the system
+            DispatchQueue.global(qos: .utility).async {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+        self.popupReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
     }
     
     @objc private func listenForWindowOpen(_ notification: Notification) {

@@ -166,6 +166,8 @@ public class PopupWindow: NSPanel, NSWindowDelegate {
         self.hasShadow = true
         self.setIsVisible(false)
         self.delegate = self
+        // the module owns the panel and may drop it while hidden; AppKit must not release it a second time
+        self.isReleasedWhenClosed = false
     }
     
     public func show(at origin: NSPoint) {
