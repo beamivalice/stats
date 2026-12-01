@@ -17,22 +17,48 @@ class Notifications: NotificationsWrapper {
         Store.shared.bool(key: "Sensors_unknown", defaultValue: false)
     }
     
-    private var temperatureLevels: [KeyValue_t] = [
-        KeyValue_t(key: "", value: "Disabled")
-    ]
     private let temperatureList: [String] = ["30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "96", "100", "105", "110"]
+    
+    private let lock = NSLock()
+    private var thresholds: [String: Double] = [:]
+    private var sensors: [Sensor_p] = []
+    
+    internal var onThresholdsChange: (() -> Void)? = nil
     
     public init(_ module: ModuleType) {
         super.init(module)
-        for p in self.temperatureList {
-            if let v = Double(p) {
-                self.temperatureLevels.append(KeyValue_t(key: p, value: temperature(v)))
-            }
-        }
     }
     
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+    
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if self.window != nil {
+            self.rebuildUI()
+        } else {
+            self.subviews.forEach { $0.removeFromSuperview() }
+        }
+    }
+    
+    private func buildTemperatureLevels() -> [KeyValue_t] {
+        let unit = UnitTemperature.current
+        var levels: [KeyValue_t] = [KeyValue_t(key: "", value: "Disabled")]
+        levels.reserveCapacity(self.temperatureList.count + 1)
+        for p in self.temperatureList {
+            if let v = Double(p) {
+                levels.append(KeyValue_t(key: p, value: Sensor.formatTemperature(v, unit: unit, fractionDigits: 0)))
+            }
+        }
+        return levels
+    }
+    
+    internal func activeSensorKeys() -> Set<String> {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        guard !self.thresholds.isEmpty else { return [] }
+        return Set(self.thresholds.keys)
     }
     
     internal func setup(_ values: [Sensor_p]? = nil) {
@@ -41,8 +67,33 @@ class Notifications: NotificationsWrapper {
         if !self.unknownSensorsState {
             values = values.filter({ $0.group != .unknown })
         }
-        self.subviews.forEach({ $0.removeFromSuperview() })
-        self.initIDs(values.map{$0.key})
+        self.sensors = values
+        self.initIDs(values.map { $0.key })
+        
+        var cachedThresholds: [String: Double] = [:]
+        for s in values {
+            let raw = s.notificationThreshold
+            if !raw.isEmpty, let threshold = Double(raw) {
+                cachedThresholds[s.key] = threshold
+            }
+        }
+        self.lock.lock()
+        self.thresholds = cachedThresholds
+        self.lock.unlock()
+        
+        if self.window != nil {
+            self.rebuildUI()
+        } else if !self.subviews.isEmpty {
+            self.subviews.forEach { $0.removeFromSuperview() }
+        }
+    }
+    
+    private func rebuildUI() {
+        self.subviews.forEach { $0.removeFromSuperview() }
+        let values = self.sensors
+        guard !values.isEmpty else { return }
+        
+        let temperatureLevels = self.buildTemperatureLevels()
         
         var types: [SensorType] = []
         values.forEach { (s: Sensor_p) in
@@ -52,7 +103,7 @@ class Notifications: NotificationsWrapper {
         }
         
         types.forEach { (typ: SensorType) in
-            let filtered = values.filter{ $0.type == typ }
+            let filtered = values.filter { $0.type == typ }
             var groups: [SensorGroup] = []
             filtered.forEach { (s: Sensor_p) in
                 if !groups.contains(s.group) {
@@ -62,10 +113,10 @@ class Notifications: NotificationsWrapper {
             
             let section = PreferencesSection(title: localizedString(typ.rawValue))
             groups.forEach { (group: SensorGroup) in
-                filtered.filter{ $0.group == group }.forEach { (s: Sensor_p) in
+                filtered.filter { $0.group == group }.forEach { (s: Sensor_p) in
                     let btn = self.selectView(
                         action: #selector(self.changeSensorNotificaion),
-                        items: s.type == .temperature ? self.temperatureLevels : notificationLevels,
+                        items: s.type == .temperature ? temperatureLevels : notificationLevels,
                         selected: s.notificationThreshold
                     )
                     btn.identifier = NSUserInterfaceItemIdentifier(rawValue: s.key)
@@ -77,11 +128,17 @@ class Notifications: NotificationsWrapper {
     }
     
     internal func usageCallback(_ values: [Sensor_p]) {
-        let sensors = values.filter({ !$0.notificationThreshold.isEmpty })
-        let title = localizedString("Sensor threshold")
+        self.lock.lock()
+        if self.thresholds.isEmpty {
+            self.lock.unlock()
+            return
+        }
+        let activeThresholds = self.thresholds
+        self.lock.unlock()
         
-        for s in sensors {
-            if let threshold = Double(s.notificationThreshold) {
+        let title = localizedString("Sensor threshold")
+        for s in values {
+            if let threshold = activeThresholds[s.key] {
                 let subtitle = localizedString("\(localizedString(s.name)): \(s.formattedPopupValue)")
                 self.checkDouble(id: s.key, value: s.value, threshold: threshold, title: title, subtitle: subtitle)
             }
@@ -91,5 +148,15 @@ class Notifications: NotificationsWrapper {
     @objc private func changeSensorNotificaion(_ sender: NSMenuItem) {
         guard let id = sender.identifier, let key = sender.representedObject as? String else { return }
         Store.shared.set(key: "sensor_\(id.rawValue)_notification", value: key)
+        
+        self.lock.lock()
+        if !key.isEmpty, let threshold = Double(key) {
+            self.thresholds[id.rawValue] = threshold
+        } else {
+            self.thresholds.removeValue(forKey: id.rawValue)
+        }
+        self.lock.unlock()
+        
+        self.onThresholdsChange?()
     }
 }

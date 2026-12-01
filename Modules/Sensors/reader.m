@@ -15,6 +15,7 @@
 @interface StatsHIDSensorSource : NSObject {
     IOHIDEventSystemClientRef _client;
     CFArrayRef _services;
+    NSMutableArray *_serviceNames;
     NSTimeInterval _lastDiscovery;
     BOOL _missingEvents;
 }
@@ -27,6 +28,7 @@
 - (void)reset {
     if (_services) { CFRelease(_services); _services = NULL; }
     if (_client) { CFRelease(_client); _client = NULL; }
+    _serviceNames = nil;
     _lastDiscovery = 0;
     _missingEvents = NO;
 }
@@ -54,24 +56,32 @@
             [self reset];
             return @{};
         }
+        CFIndex count = CFArrayGetCount(_services);
+        _serviceNames = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+        for (CFIndex i = 0; i < count; i++) {
+            IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(_services, i);
+            NSString *name = CFBridgingRelease(IOHIDServiceClientCopyProperty(service, CFSTR("Product")));
+            [_serviceNames addObject:name ?: [NSNull null]];
+        }
     }
     
-    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    CFIndex count = CFArrayGetCount(_services);
+    NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)count];
     _missingEvents = NO;
-    for (CFIndex i = 0; i < CFArrayGetCount(_services); i++) {
+    for (CFIndex i = 0; i < count; i++) {
+        id name = _serviceNames[(NSUInteger)i];
+        if (name == [NSNull null]) {
+            continue;
+        }
         IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(_services, i);
-        NSString* name = CFBridgingRelease(IOHIDServiceClientCopyProperty(service, CFSTR("Product")));
-        
         IOHIDEventRef event = IOHIDServiceClientCopyEvent(service, type, 0, 0);
         if (event == nil) {
             _missingEvents = YES;
             continue;
         }
         
-        if (name && event) {
-            double value = IOHIDEventGetFloatValue(event, IOHIDEventFieldBase(type));
-            dict[name]=@(value);
-        }
+        double value = IOHIDEventGetFloatValue(event, IOHIDEventFieldBase(type));
+        dict[name] = @(value);
         
         CFRelease(event);
     }
