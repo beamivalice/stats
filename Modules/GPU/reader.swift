@@ -99,8 +99,51 @@ internal class InfoReader: Reader<GPUs> {
         }
     }
     
+    // The accelerator's full property table is ~100 KB on Apple Silicon; copying all of it every tick cost ~2 ms
+    // and a large allocation. The services are found once (re-checked every 30 s for eGPUs) and only the keys
+    // below are read, which is ~100x cheaper.
+    private var accelerators: [io_registry_entry_t] = []
+    private var acceleratorsDiscoveredAt: TimeInterval = 0
+    private let acceleratorsLock = NSLock()
+    private static let acceleratorKeys = ["IOClass", "PerformanceStatistics", "IOPCIMatch", "IOPCIPrimaryMatch", "Removable", "AGCInfo"]
+    
+    deinit {
+        self.accelerators.forEach { IOObjectRelease($0) }
+    }
+    
+    private func acceleratorProperties() -> [NSDictionary] {
+        self.acceleratorsLock.lock()
+        defer { self.acceleratorsLock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if self.accelerators.isEmpty || now - self.acceleratorsDiscoveredAt > 30 {
+            self.accelerators.forEach { IOObjectRelease($0) }
+            self.accelerators = []
+            var iterator: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOAcceleratorClassName), &iterator) == kIOReturnSuccess {
+                var entry = IOIteratorNext(iterator)
+                while entry != 0 {
+                    self.accelerators.append(entry)
+                    entry = IOIteratorNext(iterator)
+                }
+                IOObjectRelease(iterator)
+            }
+            self.acceleratorsDiscoveredAt = now
+        }
+        
+        return self.accelerators.compactMap { entry in
+            let dict = NSMutableDictionary()
+            for key in Self.acceleratorKeys {
+                if let value = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
+                    dict[key] = value
+                }
+            }
+            return dict.count == 0 ? nil : dict
+        }
+    }
+    
     public override func read() {
-        guard let accelerators = fetchIOService(kIOAcceleratorClassName) else {
+        let accelerators = self.acceleratorProperties()
+        guard !accelerators.isEmpty else {
             return
         }
         var devices = self.devices
