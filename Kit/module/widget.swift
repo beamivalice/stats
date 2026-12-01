@@ -257,12 +257,22 @@ public class SWidget {
        Store.shared.bool(key: "keep_menubar_positions", defaultValue: false)
     }
     
+    // `isActive` is read for every widget on every reading; the stored list is still read each time (other widgets
+    // of the module change it), but it is only parsed again when the stored string changes.
+    private let listKey: String
+    private let listLock = NSLock()
+    private var parsedList: (raw: String, list: [widget_t])?
     private var list: [widget_t] {
         get {
-            let string = Store.shared.string(key: "\(self.module)_widget", defaultValue: self.defaultWidget.rawValue)
-            return string.split(separator: ",").map{ (widget_t(rawValue: String($0)) ?? .unknown)}
+            let string = Store.shared.string(key: self.listKey, defaultValue: self.defaultWidget.rawValue)
+            self.listLock.lock()
+            defer { self.listLock.unlock() }
+            if let parsed = self.parsedList, parsed.raw == string { return parsed.list }
+            let list = string.split(separator: ",").map{ (widget_t(rawValue: String($0)) ?? .unknown)}
+            self.parsedList = (string, list)
+            return list
         }
-        set { Store.shared.set(key: "\(self.module)_widget", value: newValue.map{ $0.rawValue }.joined(separator: ",")) }
+        set { Store.shared.set(key: self.listKey, value: newValue.map{ $0.rawValue }.joined(separator: ",")) }
     }
     
     private let imageProvider: () -> NSImage
@@ -272,6 +282,7 @@ public class SWidget {
     public init(_ type: widget_t, defaultWidget: widget_t, module: String, item: widget_p, image: @autoclosure @escaping () -> NSImage) {
         self.type = type
         self.module = module
+        self.listKey = "\(module)_widget"
         self.item = item
         self.defaultWidget = defaultWidget
         self.imageProvider = image
