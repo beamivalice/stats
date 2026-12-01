@@ -41,6 +41,9 @@ private func maxANEPower(for platform: Platform?) -> Double {
 }
 
 internal class InfoReader: Reader<GPUs> {
+    // set by the module: true while a popup, settings, dashboard, text widget ($ane/$fps) or Remote uses ANE/FPS
+    internal var detailsNeeded: () -> Bool = { true }
+    private var detailsWereRead = false
     private var gpus: GPUs = GPUs()
     private var displays: [gpu_s] = []
     private var devices: [device] = []
@@ -257,12 +260,26 @@ internal class InfoReader: Reader<GPUs> {
         }
         
         #if arch(arm64)
-        let anePower = self.readANEPower()
-        let aneUtil = anePower.map { min(1.0, max(0.0, $0 / self.aneMaxPower)) }
-        let fpsValue = self.readFrames()
-        for i in self.gpus.list.indices where self.gpus.list[i].IOClass.lowercased().contains("agx") {
-            self.gpus.list[i].aneUtilization = aneUtil ?? 0
-            self.gpus.list[i].fps = fpsValue
+        // Neural Engine power and frame rate cost two IOReport samples per tick; they are only read while
+        // something shows them (see `detailsNeeded`), otherwise the last values are dropped.
+        if self.detailsNeeded() {
+            let anePower = self.readANEPower()
+            let aneUtil = anePower.map { min(1.0, max(0.0, $0 / self.aneMaxPower)) }
+            let fpsValue = self.readFrames()
+            for i in self.gpus.list.indices where self.gpus.list[i].IOClass.lowercased().contains("agx") {
+                self.gpus.list[i].aneUtilization = aneUtil ?? 0
+                self.gpus.list[i].fps = fpsValue
+            }
+            self.detailsWereRead = true
+        } else if self.detailsWereRead {
+            for i in self.gpus.list.indices {
+                self.gpus.list[i].aneUtilization = nil
+                self.gpus.list[i].fps = nil
+            }
+            // the energy and frame counters restart from a fresh baseline next time
+            self.previousANERead = nil
+            self.previousFramesTime = 0
+            self.detailsWereRead = false
         }
         #endif
         

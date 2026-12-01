@@ -21,8 +21,9 @@ public struct module_c {
     internal var previewConfig: NSDictionary = NSDictionary()
     internal var summaryConfig: NSDictionary = NSDictionary()
     
-    public var hasPreview: Bool { self.previewConfig["available"] as? Bool ?? false }
-    public var hasSummary: Bool { self.summaryConfig["menu_bar"] as? Bool ?? false }
+    // read for every module on every reading; the config never changes after init
+    public private(set) var hasPreview: Bool = false
+    public private(set) var hasSummary: Bool = false
     
     init(in path: String) {
         let dict: NSDictionary = NSDictionary(contentsOfFile: path)!
@@ -76,6 +77,9 @@ public struct module_c {
         if let summaryDict = dict["Summary"] as? NSDictionary {
             self.summaryConfig = summaryDict
         }
+        
+        self.hasPreview = self.previewConfig["available"] as? Bool ?? false
+        self.hasSummary = self.summaryConfig["menu_bar"] as? Bool ?? false
     }
 }
 
@@ -112,6 +116,7 @@ open class Module {
     private var popupReleaseWork: DispatchWorkItem?
     public var isPopupVisible: Bool { self.popupVisible }
     private var settingsVisible = false
+    public var isSettingsVisible: Bool { self.settingsVisible }
     
     public var summaryCallback: ((ModuleType, Double?) -> Void)? = nil
     

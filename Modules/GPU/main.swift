@@ -143,6 +143,14 @@ public class GPU: Module {
         self.infoReader = InfoReader(.GPU) { [weak self] value in
             self?.infoCallback(value)
         }
+        self.infoReader?.detailsNeeded = { [weak self] in
+            guard let self else { return false }
+            if self.isPopupVisible || self.isSettingsVisible { return true }
+            if Store.shared.bool(key: "CombinedModules", defaultValue: false) { return true } // dashboard portal
+            if SystemStats.shared.monitoring && SystemStats.shared.isAuthorized { return true }
+            let text = self.textValue
+            return (text.contains("$ane") || text.contains("$fps")) && self.menuBar.widgets.contains { $0.isActive && $0.type == .text }
+        }
         #if arch(arm64)
         self.processReader = ProcessReader(.GPU) { [weak self] value in
             self?.popupView.processCallback(value)
