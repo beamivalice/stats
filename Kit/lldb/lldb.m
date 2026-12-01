@@ -11,7 +11,12 @@
 
 #import "lldb.h"
 
+#include <fcntl.h>
+#include <signal.h>
 #include <string>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #import <cache.h>
 #import <db.h>
@@ -275,3 +280,91 @@ using namespace std;
 }
 
 @end
+
+extern "C" __attribute__((visibility("default")))
+pid_t stats_spawn_pty(
+    const char *path,
+    char *const argv[],
+    char *const envp[],
+    int master_fd,
+    int slave_fd,
+    int devnull_fd
+) {
+    if (path == nullptr || argv == nullptr || slave_fd < 0) {
+        return -1;
+    }
+
+    int maxfd = 1024;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        int lim = (int)rl.rlim_cur;
+        if (lim > 0 && lim < 4096) {
+            maxfd = lim;
+        } else if (lim >= 4096) {
+            maxfd = 4096;
+        }
+    }
+    if (master_fd >= maxfd) { maxfd = master_fd + 1; }
+    if (slave_fd >= maxfd) { maxfd = slave_fd + 1; }
+    if (devnull_fd >= maxfd) { maxfd = devnull_fd + 1; }
+
+    pid_t pid = fork();
+    if (pid != 0) {
+        return pid;
+    }
+
+    // Strictly async-signal-safe POSIX syscalls only between fork() and execve().
+    // Become session leader and acquire slave_fd as the controlling terminal so
+    // closing master_fd (including on parent SIGTERM/SIGKILL) sends SIGHUP.
+    (void)setsid();
+    (void)ioctl(slave_fd, TIOCSCTTY, 0);
+
+    if (slave_fd != STDIN_FILENO) {
+        (void)dup2(slave_fd, STDIN_FILENO);
+    }
+    if (slave_fd != STDOUT_FILENO) {
+        (void)dup2(slave_fd, STDOUT_FILENO);
+    }
+    if (devnull_fd >= 0) {
+        if (devnull_fd != STDERR_FILENO) {
+            (void)dup2(devnull_fd, STDERR_FILENO);
+        }
+    } else {
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            if (dn != STDERR_FILENO) {
+                (void)dup2(dn, STDERR_FILENO);
+                (void)close(dn);
+            }
+        }
+    }
+
+    if (master_fd > STDERR_FILENO) {
+        (void)close(master_fd);
+    }
+    if (slave_fd > STDERR_FILENO) {
+        (void)close(slave_fd);
+    }
+    if (devnull_fd > STDERR_FILENO) {
+        (void)close(devnull_fd);
+    }
+    for (int fd = 3; fd < maxfd; fd++) {
+        (void)close(fd);
+    }
+
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    (void)sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
+
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+
+    if (envp != nullptr) {
+        execve(path, argv, envp);
+    } else {
+        execv(path, argv);
+    }
+    _exit(127);
+}

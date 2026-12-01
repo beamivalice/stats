@@ -1256,15 +1256,12 @@ internal final class NettopStream {
             _ = tcsetattr(slave, TCSANOW, &term)
         }
         
-        var actions: posix_spawn_file_actions_t? = nil
-        posix_spawn_file_actions_init(&actions)
-        posix_spawn_file_actions_adddup2(&actions, slave, STDIN_FILENO)
-        posix_spawn_file_actions_adddup2(&actions, slave, STDOUT_FILENO)
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
-        
-        var attr: posix_spawnattr_t? = nil
-        posix_spawnattr_init(&attr)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+        var devNull = open("/dev/null", O_WRONLY | O_CLOEXEC)
+        master = Self.moveAboveStdio(master)
+        slave = Self.moveAboveStdio(slave)
+        if devNull >= 0 {
+            devNull = Self.moveAboveStdio(devNull)
+        }
         
         let args = [
             "/usr/bin/nettop",
@@ -1273,19 +1270,26 @@ internal final class NettopStream {
             "-n", "-t", "external",
             "-J", "bytes_in,bytes_out"
         ]
-        var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { $0.withCString { strdup($0) } } + [nil]
-        var cEnv: [UnsafeMutablePointer<CChar>?] = ["LC_ALL=en_US.UTF-8"].map { $0.withCString { strdup($0) } } + [nil]
+        let cArgs: [UnsafeMutablePointer<CChar>?] = args.map { $0.withCString { strdup($0) } } + [nil]
+        let cEnv: [UnsafeMutablePointer<CChar>?] = ["LC_ALL=en_US.UTF-8"].map { $0.withCString { strdup($0) } } + [nil]
         
-        var childPid: pid_t = 0
-        let rc = posix_spawn(&childPid, "/usr/bin/nettop", &actions, &attr, &cArgs, &cEnv)
+        let childPid: pid_t = "/usr/bin/nettop".withCString { pathPtr in
+            cArgs.withUnsafeBufferPointer { argvBuf in
+                cEnv.withUnsafeBufferPointer { envpBuf in
+                    guard let argvBase = argvBuf.baseAddress else { return -1 }
+                    return stats_spawn_pty(pathPtr, argvBase, envpBuf.baseAddress, master, slave, devNull)
+                }
+            }
+        }
         
-        posix_spawn_file_actions_destroy(&actions)
-        posix_spawnattr_destroy(&attr)
         for ptr in cArgs { free(ptr) }
         for ptr in cEnv { free(ptr) }
         close(slave)
+        if devNull >= 0 {
+            close(devNull)
+        }
         
-        guard rc == 0, childPid > 0 else {
+        guard childPid > 0 else {
             close(master)
             self.scheduleRestartLocked()
             return
@@ -1302,15 +1306,24 @@ internal final class NettopStream {
         self.frameUpload = 0
         self.lastFrameUptime = 0
         
-        let source = DispatchSource.makeReadSource(fileDescriptor: master, queue: self.queue)
+        let masterFD = master
+        let source = DispatchSource.makeReadSource(fileDescriptor: masterFD, queue: self.queue)
         source.setEventHandler { [weak self] in
-            self?.handleReadableLocked(fd: master, source: source)
+            self?.handleReadableLocked(fd: masterFD, source: source)
         }
         source.setCancelHandler {
-            close(master)
+            close(masterFD)
         }
         self.readSource = source
         source.resume()
+    }
+    
+    private static func moveAboveStdio(_ fd: Int32) -> Int32 {
+        guard fd >= 0 && fd <= STDERR_FILENO else { return fd }
+        let moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)
+        guard moved >= 0 else { return fd }
+        close(fd)
+        return moved
     }
     
     private func stopProcessLocked() {
