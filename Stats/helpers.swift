@@ -22,6 +22,10 @@ extension AppDelegate {
             Store.shared.reset()
         }
         
+        if args.contains("--perf-hooks") {
+            self.installPerfHooks()
+        }
+
         if let disableIndex = args.firstIndex(of: "--disable") {
             if args.indices.contains(disableIndex+1) {
                 let disableModules = args[disableIndex+1].split(separator: ",")
@@ -360,6 +364,25 @@ extension AppDelegate {
         NotificationCenter.default.post(name: .toggleSettings, object: nil, userInfo: ["module": "Dashboard"])
     }
     
+    // Opt-in (launch with --perf-hooks): lets a profiling script open or close a module popup with
+    // `eu.exelban.Stats.perf.togglePopup` (object: module name), the same way the keyboard shortcut does.
+    private func installPerfHooks() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("eu.exelban.Stats.perf.togglePopup"), object: nil, queue: .main
+        ) { notification in
+            guard let name = notification.object as? String,
+                  let module = modules.first(where: { $0.enabled && $0.name.lowercased() == name.lowercased() }),
+                  let widget = module.menuBar.widgets.first(where: { $0.isActive }),
+                  let window = widget.item.window else { return }
+            NotificationCenter.default.post(name: .togglePopup, object: nil, userInfo: [
+                "module": module.name,
+                "widget": widget.type,
+                "origin": window.frame.origin,
+                "center": window.frame.width/2
+            ])
+        }
+    }
+
     internal func handleKeyEvent(_ event: NSEvent) {
         var keyCodes: [UInt16] = []
         if event.modifierFlags.contains(.control) { keyCodes.append(59) }
