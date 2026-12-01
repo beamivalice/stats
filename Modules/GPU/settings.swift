@@ -48,6 +48,8 @@ internal class Settings: NSStackView, Settings_v {
     public var setTopInterval: ((_ value: Int) -> Void) = {_ in }
     
     private var button: NSPopUpButton?
+    private let listLock = NSLock()
+    private var lastGPUModels: [String] = []
     
     public init(_ module: ModuleType) {
         self.title = module.stringValue
@@ -114,40 +116,59 @@ internal class Settings: NSStackView, Settings_v {
             items: [],
             selected: ""
         )
+        self.listLock.lock()
+        let cachedModels = self.lastGPUModels
+        self.listLock.unlock()
+        if !cachedModels.isEmpty {
+            self.populateButton(models: cachedModels)
+        }
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("GPU to show"), component: self.button!)
         ]))
     }
     
     internal func setList(_ gpus: GPUs) {
+        let models = gpus.active().map { $0.model }
+        self.listLock.lock()
+        let unchanged = (models == self.lastGPUModels)
+        if !unchanged {
+            self.lastGPUModels = models
+        }
+        self.listLock.unlock()
+        guard !unchanged else { return }
+        
+        DispatchQueue.main.async(execute: {
+            self.populateButton(models: models)
+        })
+    }
+    
+    private func populateButton(models: [String]) {
+        guard let button = self.button else { return }
         var list: [KeyValue_t] = [
             KeyValue_t(key: "automatic", value: "Automatic"),
             KeyValue_t(key: "separator", value: "separator")
         ]
-        gpus.active().forEach{ list.append(KeyValue_t(key: $0.model, value: $0.model)) }
+        models.forEach { list.append(KeyValue_t(key: $0, value: $0)) }
         
-        DispatchQueue.main.async(execute: {
-            guard let button = self.button else { return }
-            if button.menu?.items.count != list.count {
-                let menu = NSMenu()
-                
-                list.forEach { (item) in
-                    if item.key.contains("separator") {
-                        menu.addItem(NSMenuItem.separator())
-                    } else {
-                        let interfaceMenu = NSMenuItem(title: localizedString(item.value), action: nil, keyEquivalent: "")
-                        interfaceMenu.representedObject = item.key
-                        menu.addItem(interfaceMenu)
-                        if self.selectedGPU == item.key {
-                            interfaceMenu.state = .on
-                        }
+        if button.menu?.items.count != list.count {
+            let menu = NSMenu()
+            
+            list.forEach { (item) in
+                if item.key.contains("separator") {
+                    menu.addItem(NSMenuItem.separator())
+                } else {
+                    let interfaceMenu = NSMenuItem(title: localizedString(item.value), action: nil, keyEquivalent: "")
+                    interfaceMenu.representedObject = item.key
+                    menu.addItem(interfaceMenu)
+                    if self.selectedGPU == item.key {
+                        interfaceMenu.state = .on
                     }
                 }
-                
-                button.menu = menu
-                button.sizeToFit()
             }
-        })
+            
+            button.menu = menu
+            button.sizeToFit()
+        }
     }
     
     @objc private func changeUpdateInterval(_ sender: NSMenuItem) {

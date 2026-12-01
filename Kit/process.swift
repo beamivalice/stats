@@ -434,6 +434,8 @@ public final class ProcessSampler {
     private var previousAt: UInt64 = 0
     private var last: (at: UInt64, list: [Sample])?
     private var commands: [Int32: String] = [:]
+    private var pidBuffer: [pid_t] = []
+    private var deniedPids: Set<pid_t> = []
     private let timebase: mach_timebase_info_data_t = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
@@ -463,6 +465,9 @@ public final class ProcessSampler {
         self.others = [:]
         self.previous = [:]
         self.last = nil
+        self.commands = [:]
+        self.pidBuffer = []
+        self.deniedPids = []
     }
     
     // All processes: the user's own measured now, the rest from the latest `top` sample (if a consumer is active).
@@ -483,34 +488,53 @@ public final class ProcessSampler {
         }
         
         var list = self.sweep()
-        let seen = Set(list.map { $0.pid })
-        for (pid, sample) in self.others where !seen.contains(pid) {
-            list.append(sample)
+        if !self.others.isEmpty {
+            list.reserveCapacity(list.count + self.others.count)
+            for (pid, sample) in self.others {
+                if let pid32 = Int32(exactly: pid), self.previous[pid32] != nil { continue }
+                list.append(sample)
+            }
         }
         self.last = (mach_absolute_time(), list)
         return list
     }
     
     private func sweep() -> [Sample] {
-        var pids = [pid_t](repeating: 0, count: 8192)
-        let count = Int(proc_listallpids(&pids, Int32(MemoryLayout<pid_t>.size * pids.count)))
+        if self.pidBuffer.isEmpty {
+            self.pidBuffer = [pid_t](repeating: 0, count: 8192)
+        }
+        let count = Int(proc_listallpids(&self.pidBuffer, Int32(MemoryLayout<pid_t>.size * self.pidBuffer.count)))
         guard count > 0 else { return [] }
         
+        let n = min(count, self.pidBuffer.count)
         let now = mach_absolute_time()
         let elapsed = self.previousAt == 0 ? 0 : self.nanoseconds(now - self.previousAt)
-        var current: [Int32: UInt64] = [:]
-        var commands: [Int32: String] = [:]
+        let skipDenied = !self.others.isEmpty
+        var current: [Int32: UInt64] = Dictionary(minimumCapacity: self.previous.count)
+        var commands: [Int32: String] = Dictionary(minimumCapacity: self.commands.count)
+        var nextDenied: Set<pid_t> = Set(minimumCapacity: self.deniedPids.count)
         var list: [Sample] = []
-        list.reserveCapacity(count)
+        list.reserveCapacity(max(self.previous.count, 64))
         
-        for pid in pids.prefix(min(count, pids.count)) where pid > 0 {
+        for i in 0..<n {
+            let pid = self.pidBuffer[i]
+            guard pid > 0 else { continue }
+            if skipDenied && self.deniedPids.contains(pid) {
+                nextDenied.insert(pid)
+                continue
+            }
             var usage = rusage_info_v4()
             let result = withUnsafeMutablePointer(to: &usage) {
                 $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
                     proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
                 }
             }
-            guard result == 0 else { continue }
+            guard result == 0 else {
+                if errno == EPERM {
+                    nextDenied.insert(pid)
+                }
+                continue
+            }
             
             let time = usage.ri_user_time + usage.ri_system_time
             current[pid] = time
@@ -530,6 +554,7 @@ public final class ProcessSampler {
             list.append(Sample(pid: Int(pid), command: command, cpu: cpu, memory: Int64(clamping: usage.ri_phys_footprint)))
         }
         
+        self.deniedPids = nextDenied
         self.previous = current
         self.previousAt = now
         self.commands = commands
@@ -578,11 +603,19 @@ public final class ProcessSampler {
             value = value.dropLast()
         }
         guard let unit = value.last else { return nil }
-        let multipliers: [Character: Double] = ["B": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024, "T": 1024 * 1024 * 1024 * 1024]
-        if let multiplier = multipliers[unit], let number = Double(value.dropLast()) {
+        let multiplier: Double?
+        switch unit {
+        case "B": multiplier = 1
+        case "K": multiplier = 1024
+        case "M": multiplier = 1024 * 1024
+        case "G": multiplier = 1024 * 1024 * 1024
+        case "T": multiplier = 1024 * 1024 * 1024 * 1024
+        default: multiplier = nil
+        }
+        if let multiplier, let number = Double(value.dropLast()) {
             return Int64(number * multiplier)
         }
-        return Int64(value).map { $0 }
+        return Int64(value)
     }
 }
 
@@ -667,15 +700,17 @@ internal final class TopStream {
     
     private func consume(_ data: Data) {
         self.buffer.append(data)
-        while let newline = self.buffer.firstIndex(of: 0x0A) {
-            let lineData = self.buffer[self.buffer.startIndex..<newline]
-            self.buffer.removeSubrange(self.buffer.startIndex...newline)
+        var offset = self.buffer.startIndex
+        let end = self.buffer.endIndex
+        while offset < end, let newline = self.buffer[offset..<end].firstIndex(of: 0x0A) {
+            let lineData = self.buffer[offset..<newline]
+            offset = self.buffer.index(after: newline)
             let line = Substring(String(decoding: lineData, as: UTF8.self))
             let trimmed = line.drop(while: { $0 == " " })
             
             if trimmed.hasPrefix("PID") {
                 self.inRows = true
-                self.rows = []
+                self.rows.removeAll(keepingCapacity: true)
                 continue
             }
             guard self.inRows else { continue }
@@ -684,6 +719,13 @@ internal final class TopStream {
                 continue
             }
             self.rows.append(line)
+        }
+        if offset > self.buffer.startIndex {
+            if offset == end {
+                self.buffer.removeAll(keepingCapacity: true)
+            } else {
+                self.buffer.removeSubrange(self.buffer.startIndex..<offset)
+            }
         }
         
         // the sample ends when top stops writing; flush once no more data arrives for 50 ms

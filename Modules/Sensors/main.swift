@@ -19,18 +19,22 @@ public class Sensors: Module {
     private let portalView: Portal
     private let notificationsView: Notifications
     
-    private var fanValueState: FanValue {
-        FanValue(rawValue: Store.shared.string(key: "\(self.config.name)_fanValue", defaultValue: "percentage")) ?? .percentage
-    }
-    
-    private var selectedSensor: String
+    private let stateLock = NSLock()
+    private var _selectedSensor: String
+    private var _fanValueState: FanValue
+    private var _enabledSensorKeys: Set<String> = []
+    private var _enabledFanKeys: Set<String> = []
+    private var _isSettingsOpen: Bool = false
     
     public init() {
         self.settingsView = Settings(.sensors)
         self.popupView = Popup()
         self.portalView = Portal(.sensors)
         self.notificationsView = Notifications(.sensors)
-        self.selectedSensor = Store.shared.string(key: "\(ModuleType.sensors.stringValue)_sensor", defaultValue: "Average System Total")
+        let initialSelected = Store.shared.string(key: "\(ModuleType.sensors.stringValue)_sensor", defaultValue: "Average System Total")
+        let initialFanValue = FanValue(rawValue: Store.shared.string(key: "\(ModuleType.sensors.stringValue)_fanValue", defaultValue: "percentage")) ?? .percentage
+        self._selectedSensor = initialSelected
+        self._fanValueState = initialFanValue
         
         super.init(
             moduleType: .sensors,
@@ -45,13 +49,80 @@ public class Sensors: Module {
             self?.usageCallback(value)
         }
         
-        self.settingsView.setList(self.sensorsReader?.list.sensors)
-        self.popupView.setup(self.sensorsReader?.list.sensors)
-        self.portalView.setup(self.sensorsReader?.list.sensors)
-        self.notificationsView.setup(self.sensorsReader?.list.sensors)
+        let initialSensors = self.sensorsReader?.list.sensors
+        self.refreshEnabledSensors(from: initialSensors)
+        
+        self.sensorsReader?.pollScope = { [weak self] in
+            guard let self else { return .selective(keys: [], includeAllFans: false) }
+            
+            self.stateLock.lock()
+            let settingsOpen = self._isSettingsOpen
+            let selectedSensor = self._selectedSensor
+            let enabledKeys = self._enabledSensorKeys
+            let enabledFanKeys = self._enabledFanKeys
+            self.stateLock.unlock()
+            
+            if self.isPopupVisible || self.popupView.isVisible || self.isSettingsVisible || settingsOpen || self.portalView.isVisible {
+                return .all
+            }
+            if SystemStats.shared.isAuthorized && SystemStats.shared.monitoring && SystemStats.shared.isMonitoringEnabled(for: ModuleType.sensors.stringValue) {
+                return .all
+            }
+            
+            var keys = self.notificationsView.activeSensorKeys()
+            var includeAllFans = false
+            
+            for widget in self.menuBar.widgets where widget.isActive {
+                switch widget.type {
+                case .mini:
+                    keys.insert(selectedSensor)
+                case .stack:
+                    keys.formUnion(enabledKeys)
+                case .barChart:
+                    keys.formUnion(enabledFanKeys)
+                case .icon:
+                    includeAllFans = true
+                default:
+                    break
+                }
+            }
+            
+            return .selective(keys: keys, includeAllFans: includeAllFans)
+        }
+        
+        self.popupView.onVisibilityChange = { [weak self] visible in
+            guard let self, self.enabled else { return }
+            if visible {
+                self.sensorsReader?.refreshAsync()
+            } else {
+                self.sensorsReader?.cancelPendingFollowUp()
+            }
+        }
+        self.portalView.onVisibilityChange = { [weak self] visible in
+            guard let self, self.enabled else { return }
+            if visible {
+                self.sensorsReader?.refreshAsync()
+            } else {
+                self.sensorsReader?.cancelPendingFollowUp()
+            }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(self.handleWindowOpen), name: .openWindow, object: nil)
+        
+        self.settingsView.setList(initialSensors)
+        self.popupView.setup(initialSensors)
+        self.portalView.setup(initialSensors)
+        self.notificationsView.setup(initialSensors)
         
         self.settingsView.callback = { [weak self] in
-            self?.sensorsReader?.read()
+            self?.sensorsReader?.refreshAsync()
+        }
+        self.settingsView.onSensorToggle = { [weak self] key, enabled in
+            self?.updateEnabledSensor(key: key, enabled: enabled)
+        }
+        self.settingsView.onFanValueChange = { [weak self] value in
+            self?.stateLock.lock()
+            self?._fanValueState = value
+            self?.stateLock.unlock()
         }
         self.settingsView.setInterval = { [weak self] value in
             self?.sensorsReader?.setInterval(value)
@@ -59,32 +130,92 @@ public class Sensors: Module {
         self.settingsView.HIDcallback = { [weak self] in
             DispatchQueue.global(qos: .background).async {
                 self?.sensorsReader?.HIDCallback()
+                let sensors = self?.sensorsReader?.list.sensors
+                self?.refreshEnabledSensors(from: sensors)
                 DispatchQueue.main.async {
-                    self?.popupView.setup(self?.sensorsReader?.list.sensors)
-                    self?.portalView.setup(self?.sensorsReader?.list.sensors)
-                    self?.settingsView.setList(self?.sensorsReader?.list.sensors)
-                    self?.notificationsView.setup(self?.sensorsReader?.list.sensors)
+                    self?.popupView.setup(sensors)
+                    self?.portalView.setup(sensors)
+                    self?.settingsView.setList(sensors)
+                    self?.notificationsView.setup(sensors)
                 }
             }
         }
         self.settingsView.unknownCallback = { [weak self] in
             DispatchQueue.global(qos: .background).async {
                 self?.sensorsReader?.unknownCallback()
+                let sensors = self?.sensorsReader?.list.sensors
+                self?.refreshEnabledSensors(from: sensors)
                 DispatchQueue.main.async {
-                    self?.popupView.setup(self?.sensorsReader?.list.sensors)
-                    self?.portalView.setup(self?.sensorsReader?.list.sensors)
-                    self?.settingsView.setList(self?.sensorsReader?.list.sensors)
-                    self?.notificationsView.setup(self?.sensorsReader?.list.sensors)
+                    self?.popupView.setup(sensors)
+                    self?.portalView.setup(sensors)
+                    self?.settingsView.setList(sensors)
+                    self?.notificationsView.setup(sensors)
                 }
             }
         }
-        self.selectedSensor = Store.shared.string(key: "\(ModuleType.sensors.stringValue)_sensor", defaultValue: self.selectedSensor)
         self.settingsView.selectedHandler = { [weak self] value in
-            self?.selectedSensor = value
-            self?.sensorsReader?.read()
+            self?.stateLock.lock()
+            self?._selectedSensor = value
+            self?.stateLock.unlock()
+            self?.sensorsReader?.refreshAsync()
+        }
+        self.notificationsView.onThresholdsChange = { [weak self] in
+            self?.sensorsReader?.refreshAsync()
         }
         
         self.setReaders([self.sensorsReader])
+    }
+    
+    deinit {
+        NotificationCenter.default.removeObserver(self, name: .openWindow, object: nil)
+    }
+    
+    @objc private func handleWindowOpen(_ notification: Notification) {
+        guard let state = notification.userInfo?["state"] as? Bool else { return }
+        let isSensors = state && (notification.userInfo?["module"] as? String == self.config.name)
+        
+        self.stateLock.lock()
+        let changed = self._isSettingsOpen != isSensors
+        self._isSettingsOpen = isSensors
+        self.stateLock.unlock()
+        
+        guard changed, self.enabled else { return }
+        if isSensors {
+            self.sensorsReader?.refreshAsync()
+        } else {
+            self.sensorsReader?.cancelPendingFollowUp()
+        }
+    }
+    
+    private func refreshEnabledSensors(from sensors: [Sensor_p]?) {
+        guard let sensors else { return }
+        var enabledKeys = Set<String>()
+        var enabledFans = Set<String>()
+        for s in sensors where s.state {
+            enabledKeys.insert(s.key)
+            if s is Fan {
+                enabledFans.insert(s.key)
+            }
+        }
+        self.stateLock.lock()
+        self._enabledSensorKeys = enabledKeys
+        self._enabledFanKeys = enabledFans
+        self.stateLock.unlock()
+    }
+    
+    private func updateEnabledSensor(key: String, enabled: Bool) {
+        let isFan = self.sensorsReader?.list.sensors.first(where: { $0.key == key }) is Fan
+        self.stateLock.lock()
+        if enabled {
+            self._enabledSensorKeys.insert(key)
+            if isFan {
+                self._enabledFanKeys.insert(key)
+            }
+        } else {
+            self._enabledSensorKeys.remove(key)
+            self._enabledFanKeys.remove(key)
+        }
+        self.stateLock.unlock()
     }
     
     public override func willTerminate() {
@@ -102,21 +233,40 @@ public class Sensors: Module {
     private func usageCallback(_ raw: Sensors_List?) {
         guard let value = raw, self.enabled else { return }
         
-        self.popupView.usageCallback(value.sensors)
-        self.portalView.usageCallback(value.sensors)
-        self.notificationsView.usageCallback(value.sensors)
+        let sensors = value.sensors
+        let polledKeys: Set<String>? = self.sensorsReader == nil ? Set<String>() : self.sensorsReader?.lastPolledKeys
         
-        let activeWidgets = self.menuBar.widgets.filter{ $0.isActive }
-        self.sensorsReader?.sleepMode(state: activeWidgets.contains(where: {$0.item is Label}) && activeWidgets.count == 1)
+        self.popupView.usageCallback(sensors, polledKeys: polledKeys)
+        self.portalView.usageCallback(sensors)
+        self.notificationsView.usageCallback(sensors)
+        
+        let activeWidgets = self.menuBar.widgets.filter { $0.isActive }
+        self.sensorsReader?.sleepMode(state: activeWidgets.count == 1 && activeWidgets[0].type == .label)
+        
+        self.stateLock.lock()
+        let selectedSensor = self._selectedSensor
+        let fanValueState = self._fanValueState
+        let enabledKeys = self._enabledSensorKeys
+        let enabledFanKeys = self._enabledFanKeys
+        self.stateLock.unlock()
+        
+        let useCachedEnabled = (self.sensorsReader != nil)
+        let tempUnit = UnitTemperature.current
         
         activeWidgets.forEach { (w: SWidget) in
             switch w.item {
             case let widget as Mini:
-                if let active = value.sensors.first(where: { $0.key == self.selectedSensor }) {
-                    var value: Double = active.localValue/100
+                if let active = sensors.first(where: { $0.key == selectedSensor }) {
+                    var value: Double
+                    if let sensor = active as? Sensor {
+                        let local = sensor.localValue(in: tempUnit)
+                        value = (sensor.type == .temperature ? local.rounded(.toNearestOrEven) : local) / 100
+                    } else {
+                        value = active.localValue / 100
+                    }
                     var unit: String = active.miniUnit
-                    if let fan = active as? Fan, self.fanValueState == .percentage {
-                        value = Double(fan.percentage)/100
+                    if let fan = active as? Fan, fanValueState == .percentage {
+                        value = Double(fan.percentage) / 100
                         unit = "%"
                     }
                     if value > 999 {
@@ -127,30 +277,36 @@ public class Sensors: Module {
                 }
             case let widget as StackWidget:
                 var list: [Stack_t] = []
-                
-                value.sensors.forEach { (s: Sensor_p) in
-                    if s.state {
-                        var value = s.formattedMiniValue
+                if !useCachedEnabled || !enabledKeys.isEmpty {
+                    for s in sensors {
+                        let isEnabled = useCachedEnabled ? enabledKeys.contains(s.key) : (s.group != .unknown && s.state)
+                        guard isEnabled else { continue }
+                        let formatted: String
                         if let f = s as? Fan {
-                            if self.fanValueState == .percentage {
-                                value = "\(f.percentage)%"
-                            }
+                            formatted = fanValueState == .percentage ? "\(f.percentage)%" : f.formattedMiniValue
+                        } else if let sensor = s as? Sensor {
+                            formatted = sensor.formattedMiniValue(in: tempUnit)
+                        } else {
+                            formatted = s.formattedMiniValue
                         }
-                        list.append(Stack_t(key: s.key, value: value))
+                        list.append(Stack_t(key: s.key, value: formatted))
                     }
                 }
-                
                 widget.setValues(list)
             case let widget as BarChart:
                 var flatList: [[ColorValue]] = []
-                value.sensors.filter{ $0 is Fan }.forEach { (s: Sensor_p) in
-                    if s.state, let f = s as? Fan {
-                        flatList.append([ColorValue(Double(f.percentage) / 100)])
+                if !useCachedEnabled || !enabledFanKeys.isEmpty {
+                    for s in sensors {
+                        guard let f = s as? Fan else { continue }
+                        let isEnabled = useCachedEnabled ? enabledFanKeys.contains(f.key) : f.state
+                        if isEnabled {
+                            flatList.append([ColorValue(Double(f.percentage) / 100)])
+                        }
                     }
                 }
                 widget.setValue(flatList)
             case let widget as IconWidget:
-                widget.setValue(value.sensors.contains(where: { $0 is Fan && !$0.isComputed && $0.value > 0 }))
+                widget.setValue(sensors.contains(where: { $0 is Fan && !$0.isComputed && $0.value > 0 }))
             default: break
             }
         }

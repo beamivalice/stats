@@ -26,10 +26,13 @@ internal class Settings: NSStackView, Settings_v {
     public var unknownCallback: (() -> Void) = {}
     public var setInterval: ((_ value: Int) -> Void) = {_ in }
     public var selectedHandler: (String) -> Void = {_ in }
+    public var onSensorToggle: ((String, Bool) -> Void)? = nil
+    public var onFanValueChange: ((FanValue) -> Void)? = nil
     
     private let title: String
     private var list: [Sensor_p] = []
     private var sensorsPrefs: PreferencesSection?
+    private var baseSectionsLoaded: Bool = false
     private var selectedSensor: String = "Average System Total"
     
     public init(_ module: ModuleType) {
@@ -47,6 +50,11 @@ internal class Settings: NSStackView, Settings_v {
         self.unknownSensorsState = Store.shared.bool(key: "\(self.title)_unknown", defaultValue: self.unknownSensorsState)
         self.fanValueState = FanValue(rawValue: Store.shared.string(key: "\(self.title)_fanValue", defaultValue: self.fanValueState.rawValue)) ?? .percentage
         self.selectedSensor = Store.shared.string(key: "\(self.title)_sensor", defaultValue: self.selectedSensor)
+    }
+    
+    private func ensureBaseSections() {
+        guard !self.baseSectionsLoaded else { return }
+        self.baseSectionsLoaded = true
         
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Update interval"), component: self.selectView(
@@ -100,12 +108,20 @@ internal class Settings: NSStackView, Settings_v {
     
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        self.load(widgets: self.widgets)
+        if self.window != nil {
+            self.ensureBaseSections()
+            self.load(widgets: self.widgets)
+        } else {
+            self.subviews.filter({ $0.identifier == NSUserInterfaceItemIdentifier("sensor") }).forEach { v in
+                v.removeFromSuperview()
+            }
+        }
     }
     
     public func load(widgets: [widget_t]) {
         self.widgets = widgets
         guard self.window != nil else { return }
+        self.ensureBaseSections()
         
         var sensors = self.list
         guard !sensors.isEmpty else {
@@ -171,7 +187,9 @@ internal class Settings: NSStackView, Settings_v {
     
     @objc private func toggleSensor(_ sender: NSControl) {
         guard let id = sender.identifier else { return }
-        Store.shared.set(key: "sensor_\(id.rawValue)", value: controlState(sender))
+        let state = controlState(sender)
+        Store.shared.set(key: "sensor_\(id.rawValue)", value: state)
+        self.onSensorToggle?(id.rawValue, state)
         self.callback()
     }
     @objc private func changeUpdateInterval(_ sender: NSMenuItem) {
@@ -203,6 +221,7 @@ internal class Settings: NSStackView, Settings_v {
         if let key = sender.representedObject as? String, let value = FanValue(rawValue: key) {
             self.fanValueState = value
             Store.shared.set(key: "\(self.title)_fanValue", value: self.fanValueState.rawValue)
+            self.onFanValueChange?(value)
             self.callback()
         }
     }

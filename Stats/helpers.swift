@@ -337,6 +337,7 @@ extension AppDelegate {
             }
         }
         self.icon()
+        self.updateKeyboardMonitors()
     }
     
     internal func icon() {
@@ -401,6 +402,32 @@ extension AppDelegate {
         }
     }
 
+    internal func updateKeyboardMonitors() {
+        let hasShortcuts = modules.contains { $0.enabled && !$0.popupKeyboardShortcut.isEmpty }
+        if hasShortcuts {
+            if self.globalKeyMonitor == nil {
+                self.globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+                    self?.handleKeyEvent(event)
+                }
+            }
+            if self.localKeyMonitor == nil {
+                self.localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+                    self?.handleKeyEvent(event)
+                    return event
+                }
+            }
+        } else {
+            if let monitor = self.globalKeyMonitor {
+                NSEvent.removeMonitor(monitor)
+                self.globalKeyMonitor = nil
+            }
+            if let monitor = self.localKeyMonitor {
+                NSEvent.removeMonitor(monitor)
+                self.localKeyMonitor = nil
+            }
+        }
+    }
+    
     internal func handleKeyEvent(_ event: NSEvent) {
         var keyCodes: [UInt16] = []
         if event.modifierFlags.contains(.control) { keyCodes.append(59) }

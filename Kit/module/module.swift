@@ -8,9 +8,47 @@
 
 import Cocoa
 
+private final class ModuleIconStorage {
+    private let lock = NSLock()
+    private let symbol: String?
+    private let alternativeSymbol: String?
+    private var loaded: Bool = false
+    private var cached: NSImage?
+    
+    init(symbol: String?, alternativeSymbol: String?) {
+        self.symbol = symbol
+        self.alternativeSymbol = alternativeSymbol
+    }
+    
+    var image: NSImage? {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        if self.loaded { return self.cached }
+        self.loaded = true
+        if let symbol = self.symbol {
+            self.cached = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        }
+        if self.cached == nil, let alt = self.alternativeSymbol {
+            self.cached = NSImage(systemSymbolName: alt, accessibilityDescription: nil)
+        }
+        return self.cached
+    }
+    
+    func set(_ image: NSImage?) {
+        self.lock.lock()
+        self.loaded = true
+        self.cached = image
+        self.lock.unlock()
+    }
+}
+
 public struct module_c {
     public var name: String
-    public var icon: NSImage?
+    private let iconStorage: ModuleIconStorage
+    public var icon: NSImage? {
+        get { self.iconStorage.image }
+        set { self.iconStorage.set(newValue) }
+    }
     
     public var defaultState: Bool = false
     internal var defaultWidget: widget_t = .unknown
@@ -37,12 +75,10 @@ public struct module_c {
         if let state = dict["State"] as? Bool {
             self.defaultState = state
         }
-        if let symbol = dict["Symbol"] as? String {
-            self.icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        }
-        if self.icon == nil, let symbol = dict["AlternativeSymbol"] as? String {
-            self.icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        }
+        self.iconStorage = ModuleIconStorage(
+            symbol: dict["Symbol"] as? String,
+            alternativeSymbol: dict["AlternativeSymbol"] as? String
+        )
         
         if let widgetsDict = dict["Widgets"] as? NSDictionary {
             var list: [String: Int] = [:]
@@ -91,7 +127,18 @@ open class Module {
     
     public var menuBar: MenuBar
     public var window: Window? = nil
-    public let portal: Portal_p?
+    
+    private var _portal: Portal_p? = nil
+    private var portalResolved: Bool = false
+    open var supportsPortal: Bool { false }
+    public var hasPortal: Bool { self._portal != nil || self.supportsPortal }
+    public var portal: Portal_p? {
+        if let p = self._portal { return p }
+        guard !self.portalResolved, self.supportsPortal else { return nil }
+        self.portalResolved = true
+        self._portal = self.makePortal()
+        return self._portal
+    }
     
     public var name: String { self.config.name }
     public var combinedPosition: Int {
@@ -100,18 +147,26 @@ open class Module {
     }
     public var userDefaults: UserDefaults? = UserDefaults(suiteName: "\(Bundle.main.object(forInfoDictionaryKey: "TeamId") as! String).eu.exelban.Stats.widgets")
     
-    public var popupKeyboardShortcut: [UInt16] { self.popupView?.keyboardShortcut ?? [] }
+    private var cachedKeyboardShortcut: [UInt16] = []
+    public var popupKeyboardShortcut: [UInt16] {
+        self.popupView?.keyboardShortcut ?? self.cachedKeyboardShortcut
+    }
     
     public let moduleType: ModuleType
     
     private var settingsView: Settings_v? = nil
+    private var settingsResolved: Bool = false
     private var popup: PopupWindow? = nil
     private var popupView: Popup_p? = nil
+    private var popupResolved: Bool = false
     private var notificationsView: NotificationsWrapper? = nil
+    private var notificationsResolved: Bool = false
     private var previewView: PreviewWrapper? = nil
+    private var previewResolved: Bool = false
     
     private let log: NextLog
     private var readers: [Reader_p] = []
+    private var readersInitialized: Bool = false
     private var popupVisible = false
     private var popupReleaseWork: DispatchWorkItem?
     public var isPopupVisible: Bool { self.popupVisible }
@@ -134,15 +189,31 @@ open class Module {
         preview: PreviewWrapper? = nil
     ) {
         self.moduleType = moduleType
-        self.portal = portal
+        self._portal = portal
+        self.portalResolved = portal != nil
         self.config = module_c(in: Bundle(for: type(of: self)).path(forResource: "config", ofType: "plist")!)
         
         self.log = NextLog.shared.copy(category: self.config.name)
         self.settingsView = settings
+        self.settingsResolved = settings != nil
         self.popupView = popup
+        self.popupResolved = popup != nil
         self.notificationsView = notifications
+        self.notificationsResolved = notifications != nil
         self.previewView = preview
+        self.previewResolved = preview != nil
         self.menuBar = MenuBar(moduleName: self.config.name)
+        self.cachedKeyboardShortcut = Store.shared.array(key: "\(self.config.name)_popup_keyboardShortcut", defaultValue: []) as? [UInt16] ?? []
+        self.commonInit()
+    }
+    
+    open func makePopup() -> Popup_p? { nil }
+    open func makeSettings() -> Settings_v? { nil }
+    open func makePortal() -> Portal_p? { nil }
+    open func makeNotifications() -> NotificationsWrapper? { nil }
+    open func makePreview() -> PreviewWrapper? { nil }
+    
+    private func commonInit() {
         self.available = self.isAvailable()
         self.enabled = Store.shared.bool(key: "\(self.config.name)_state", defaultValue: self.config.defaultState)
         self.userDefaults?.set(self.enabled, forKey: "\(self.config.name)_state")
@@ -165,6 +236,7 @@ open class Module {
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForPopupToggle), name: .togglePopup, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForToggleWidget), name: .toggleWidget, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForWindowOpen), name: .openWindow, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.listenForKeyboardShortcutChange), name: .popupKeyboardShortcutChanged, object: nil)
         
         // swiftlint:disable empty_count
         if self.config.widgetsConfig.count != 0 {
@@ -179,6 +251,38 @@ open class Module {
         NotificationCenter.default.removeObserver(self)
     }
     
+    private func resolveSettingsView() -> Settings_v? {
+        if !self.settingsResolved {
+            self.settingsResolved = true
+            self.settingsView = self.makeSettings()
+        }
+        return self.settingsView
+    }
+    
+    private func resolvePopupView() -> Popup_p? {
+        if !self.popupResolved {
+            self.popupResolved = true
+            self.popupView = self.makePopup()
+        }
+        return self.popupView
+    }
+    
+    private func resolveNotificationsView() -> NotificationsWrapper? {
+        if !self.notificationsResolved {
+            self.notificationsResolved = true
+            self.notificationsView = self.makeNotifications()
+        }
+        return self.notificationsView
+    }
+    
+    private func resolvePreviewView() -> PreviewWrapper? {
+        if !self.previewResolved {
+            self.previewResolved = true
+            self.previewView = self.makePreview()
+        }
+        return self.previewView
+    }
+    
     // create the settings window when first opened
     public func ensureSettingsWindow() -> Window? {
         guard self.available else { return nil }
@@ -187,21 +291,36 @@ open class Module {
         self.window = Window(
             config: self.config,
             widgets: self.menuBar.widgets,
-            modulePreview: self.previewView,
-            moduleSettings: self.settingsView,
-            popupSettings: self.popupView,
-            notificationsSettings: self.notificationsView
+            modulePreview: self.resolvePreviewView(),
+            moduleSettings: self.resolveSettingsView(),
+            popupProvider: { [weak self] in self?.resolvePopupView() },
+            notificationsProvider: { [weak self] in self?.resolveNotificationsView() }
         )
         self.window?.setState(self.enabled)
         
         return self.window
     }
     
+    public func releaseSettingsWindow() {
+        self.window?.detachViews()
+        self.window = nil
+    }
+    
+    // override in subclasses to defer reader allocation until the module is mounted or enabled
+    open func setupReaders() {}
+    
+    private func ensureReaders() {
+        guard self.available, !self.readersInitialized else { return }
+        self.readersInitialized = true
+        self.setupReaders()
+    }
+    
     // load function which call when app start
     public func mount() {
         guard self.enabled else { return }
-        self.startReaders()
+        self.ensureReaders()
         self.menuBar.enable()
+        self.startReaders()
     }
     
     // disable module
@@ -231,8 +350,9 @@ open class Module {
         self.enabled = true
         Store.shared.set(key: "\(self.config.name)_state", value: true)
         self.userDefaults?.set(true, forKey: "\(self.config.name)_state")
-        self.startReaders()
+        self.ensureReaders()
         self.menuBar.enable()
+        self.startReaders()
         self.window?.setState(self.enabled)
         debug("Module enabled", log: self.log)
     }
@@ -263,11 +383,11 @@ open class Module {
     }
     
     public func summaryCallback(_ value: Double?) {
-        guard self.config.hasSummary else { return }
+        guard self.config.hasSummary, let callback = self.summaryCallback else { return }
         
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.summaryCallback?(self.moduleType, value)
+            callback(self.moduleType, value)
         }
     }
     
@@ -367,11 +487,12 @@ open class Module {
             return
         }
         
-        if self.popup?.isVisible != true, let view = self.popupView as? PopupWrapper {
+        let popupView = self.resolvePopupView()
+        if self.popup?.isVisible != true, let view = popupView as? PopupWrapper {
             view.prepareForDisplay()
         }
         if self.popup == nil {
-            self.popup = PopupWindow(title: self.config.name, module: self.moduleType, view: self.popupView, visibilityCallback: self.popupVisibilityCallback)
+            self.popup = PopupWindow(title: self.config.name, module: self.moduleType, view: popupView, visibilityCallback: self.popupVisibilityCallback)
         }
         guard let popup = self.popup else { return }
         
@@ -435,6 +556,13 @@ open class Module {
         if let popup = self.popup, popup.isVisible && !popup.locked {
             self.popup?.setIsVisible(false)
         }
+    }
+    
+    @objc private func listenForKeyboardShortcutChange(_ notification: Notification) {
+        guard let name = notification.userInfo?["module"] as? String, name == self.config.name else {
+            return
+        }
+        self.cachedKeyboardShortcut = Store.shared.array(key: "\(self.config.name)_popup_keyboardShortcut", defaultValue: []) as? [UInt16] ?? []
     }
     
     @objc private func listenForToggleWidget(_ notification: Notification) {

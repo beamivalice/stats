@@ -222,19 +222,128 @@ public class ChartView: NSView {
     }
 }
 
+private enum ChartDateFormatters {
+    private static let lock = NSLock()
+    private static let full: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "dd/MM HH:mm:ss"
+        return f
+    }()
+    private static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+    
+    static func fullString(from date: Date) -> String {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return self.full.string(from: date)
+    }
+    
+    static func timeString(from date: Date) -> String {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return self.time.string(from: date)
+    }
+}
+
 public final class LineChartData {
+    // Fixed-size inline ring of recent positive intervals (zero heap allocation).
+    private struct DeltaRing {
+        static let maxSlots = 9
+        private var d0: TimeInterval = 0
+        private var d1: TimeInterval = 0
+        private var d2: TimeInterval = 0
+        private var d3: TimeInterval = 0
+        private var d4: TimeInterval = 0
+        private var d5: TimeInterval = 0
+        private var d6: TimeInterval = 0
+        private var d7: TimeInterval = 0
+        private var d8: TimeInterval = 0
+        var count: Int = 0
+        private var head: Int = 0
+        
+        private subscript(index: Int) -> TimeInterval {
+            get {
+                switch index {
+                case 0: return self.d0
+                case 1: return self.d1
+                case 2: return self.d2
+                case 3: return self.d3
+                case 4: return self.d4
+                case 5: return self.d5
+                case 6: return self.d6
+                case 7: return self.d7
+                default: return self.d8
+                }
+            }
+            set {
+                switch index {
+                case 0: self.d0 = newValue
+                case 1: self.d1 = newValue
+                case 2: self.d2 = newValue
+                case 3: self.d3 = newValue
+                case 4: self.d4 = newValue
+                case 5: self.d5 = newValue
+                case 6: self.d6 = newValue
+                case 7: self.d7 = newValue
+                default: self.d8 = newValue
+                }
+            }
+        }
+        
+        mutating func reset() {
+            self.count = 0
+            self.head = 0
+        }
+        
+        mutating func append(_ delta: TimeInterval, limit: Int) {
+            let cap = min(Self.maxSlots, limit)
+            guard cap > 0 else { return }
+            if self.count < cap {
+                self[self.count] = delta
+                self.count += 1
+            } else {
+                self[self.head] = delta
+                self.head += 1
+                if self.head >= cap { self.head = 0 }
+            }
+        }
+        
+        func median() -> TimeInterval? {
+            let c = self.count
+            guard c >= 2 else { return nil }
+            var sorted = self
+            for i in 1..<c {
+                let key = sorted[i]
+                var j = i - 1
+                while j >= 0 && sorted[j] > key {
+                    sorted[j + 1] = sorted[j]
+                    j -= 1
+                }
+                sorted[j + 1] = key
+            }
+            return sorted[c / 2]
+        }
+    }
+    
     private let lock = NSLock()
-    private var points: [DoubleValue?]
+    private var _capacity: Int
+    private var points: [DoubleValue?] = []
     private var head: Int = 0
+    private var lastTs: Date? = nil
+    private var recentDeltas = DeltaRing()
+    private var writesSinceLastDelta: Int = 0
     
     public init(capacity: Int) {
-        self.points = Array(repeating: nil, count: max(capacity, 2))
+        self._capacity = max(capacity, 2)
     }
     
     public var capacity: Int {
         self.lock.lock()
         defer { self.lock.unlock() }
-        return self.points.count
+        return self._capacity
     }
     
     public func snapshot() -> [DoubleValue?] {
@@ -252,36 +361,59 @@ public final class LineChartData {
         }
         self.lock.lock()
         defer { self.lock.unlock() }
-        let n = self.points.count
+        let n = self._capacity
         guard n > 0 else { return }
+        if self.points.isEmpty {
+            self.points = Array(repeating: nil, count: n)
+            self.head = 0
+        }
         
-        if let stats = self.intervalStatsLocked() {
-            let gap = value.ts.timeIntervalSince(stats.lastTs)
-            if gap >= 2.0, gap > stats.typical * 1.5 {
-                let missing = min(Int((gap / stats.typical).rounded()) - 1, n - 1)
-                for _ in 0..<max(0, missing) {
-                    self.points[self.head] = nil
-                    self.head = (self.head + 1) % n
+        var insertedGap = false
+        if let lastTs = self.lastTs {
+            let gap = value.ts.timeIntervalSince(lastTs)
+            if gap >= 2.0, let typical = self.recentDeltas.median(), gap > typical * 1.5 {
+                let missing = min(Int((gap / typical).rounded()) - 1, n - 1)
+                if missing > 0 {
+                    for _ in 0..<missing {
+                        self.points[self.head] = nil
+                        self.head = (self.head + 1) % n
+                    }
+                    insertedGap = true
+                    self.writesSinceLastDelta += missing + 1
+                    if self.writesSinceLastDelta >= n {
+                        self.recentDeltas.reset()
+                        self.writesSinceLastDelta = 0
+                    }
                 }
+            }
+            if !insertedGap && gap > 0 {
+                self.recentDeltas.append(gap, limit: max(n - 1, 0))
+                self.writesSinceLastDelta = 0
             }
         }
         
         self.points[self.head] = value
         self.head = (self.head + 1) % n
+        self.lastTs = value.ts
     }
     
     fileprivate func clear() {
         self.lock.lock()
         defer { self.lock.unlock() }
-        self.points = Array(repeating: nil, count: self.points.count)
+        self.points.removeAll(keepingCapacity: false)
         self.head = 0
+        self.lastTs = nil
+        self.recentDeltas.reset()
+        self.writesSinceLastDelta = 0
     }
     
     public func resize(_ capacity: Int) {
         let capacity = max(capacity, 2)
         self.lock.lock()
         defer { self.lock.unlock() }
-        guard self.points.count != capacity else { return }
+        guard self._capacity != capacity else { return }
+        self._capacity = capacity
+        guard !self.points.isEmpty else { return }
         let ordered = self.orderedPointsLocked()
         if capacity < ordered.count {
             self.points = Array(ordered.suffix(capacity))
@@ -289,18 +421,24 @@ public final class LineChartData {
             self.points = Array(repeating: nil, count: capacity - ordered.count) + ordered
         }
         self.head = 0
+        self.rebuildDeltaStatsLocked()
     }
     
     public func setPoints(_ points: [DoubleValue]) {
         self.lock.lock()
         defer { self.lock.unlock() }
+        self._capacity = points.count
         self.points = points.map { Optional($0) }
         self.head = 0
+        self.rebuildDeltaStatsLocked()
     }
     
     private func orderedPointsLocked() -> [DoubleValue?] {
-        let n = self.points.count
+        let n = self._capacity
         guard n > 0 else { return [] }
+        if self.points.isEmpty {
+            return Array(repeating: nil, count: n)
+        }
         var result: [DoubleValue?] = []
         result.reserveCapacity(n)
         for i in 0..<n {
@@ -309,29 +447,32 @@ public final class LineChartData {
         return result
     }
     
-    private func intervalStatsLocked() -> (lastTs: Date, typical: TimeInterval)? {
-        var deltas: [TimeInterval] = []
-        var prev: Date?
-        var lastTs: Date?
+    private func rebuildDeltaStatsLocked() {
+        self.lastTs = nil
+        self.recentDeltas.reset()
+        self.writesSinceLastDelta = 0
         let n = self.points.count
+        let limit = max(n - 1, 0)
+        var prev: Date?
         for i in 0..<n {
-            let p = self.points[(self.head + i) % n]
-            if let p {
+            if let p = self.points[(self.head + i) % n] {
                 if let prev {
                     let d = p.ts.timeIntervalSince(prev)
-                    if d > 0 { deltas.append(d) }
+                    if d > 0 {
+                        self.recentDeltas.append(d, limit: limit)
+                        self.writesSinceLastDelta = 0
+                    }
                 }
                 prev = p.ts
-                lastTs = p.ts
+                self.lastTs = p.ts
             } else {
                 prev = nil
+                if self.lastTs != nil {
+                    self.writesSinceLastDelta += 1
+                }
             }
         }
-        guard let lastTs, deltas.count >= 2 else { return nil }
-        deltas.sort()
-        return (lastTs, deltas[deltas.count / 2])
     }
-    
 }
 
 public class LineChartView: ChartView {
@@ -343,11 +484,9 @@ public class LineChartView: ChartView {
     }
     
     private let plot = PlotView()
-    private let minMaxLabel = NSTextField(labelWithString: "")
+    private var minMaxLabel: NSTextField? = nil
     private static let xLegendFont = NSFont.systemFont(ofSize: 9, weight: .light)
     private static let xLegendSampleWidth = "00:00:00".widthOfString(usingFont: xLegendFont)
-    
-    private let dateFormatter = DateFormatter()
     
     private let history: LineChartData
     private var shadowPoints: [DoubleValue?] = []
@@ -365,7 +504,6 @@ public class LineChartView: ChartView {
     private var scale: Scale
     private var fixedScale: Double
     private var zeroValue: Double
-    private let legendDateFormatter = DateFormatter()
     
     private var cursor: NSPoint? = nil
     private var stop: Bool = false
@@ -400,13 +538,6 @@ public class LineChartView: ChartView {
         self.plot.autoresizingMask = [.width, .height]
         self.plot.wantsLayer = true
         self.addSubview(self.plot)
-        
-        self.minMaxLabel.font = NSFont.systemFont(ofSize: 9, weight: .light)
-        self.minMaxLabel.isHidden = true
-        self.addSubview(self.minMaxLabel)
-        
-        self.dateFormatter.dateFormat = "dd/MM HH:mm:ss"
-        self.legendDateFormatter.dateFormat = "HH:mm:ss"
         
         self.addTrackingArea(NSTrackingArea(
             rect: CGRect(x: 0, y: 0, width: self.frame.width, height: self.frame.height),
@@ -557,13 +688,24 @@ public class LineChartView: ChartView {
             }
         }
         
-        self.minMaxLabel.isHidden = !minMax
         if minMax {
-            self.minMaxLabel.stringValue = toolTipFunc?(DoubleValue(maxValue)) ?? "\(Int(maxValue.rounded(toPlaces: 2) * 100))\(suffix)"
-            self.minMaxLabel.textColor = self.isDarkMode ? .white : .textColor
-            self.minMaxLabel.sizeToFit()
-            let y = flipY ? xLegendHeight : height + xLegendHeight - self.minMaxLabel.frame.height
-            self.minMaxLabel.setFrameOrigin(NSPoint(x: 0, y: y))
+            let label: NSTextField
+            if let existing = self.minMaxLabel {
+                label = existing
+            } else {
+                label = NSTextField(labelWithString: "")
+                label.font = LineChartView.xLegendFont
+                self.addSubview(label)
+                self.minMaxLabel = label
+            }
+            label.isHidden = false
+            label.stringValue = toolTipFunc?(DoubleValue(maxValue)) ?? "\(Int(maxValue.rounded(toPlaces: 2) * 100))\(suffix)"
+            label.textColor = self.isDarkMode ? .white : .textColor
+            label.sizeToFit()
+            let y = flipY ? xLegendHeight : height + xLegendHeight - label.frame.height
+            label.setFrameOrigin(NSPoint(x: 0, y: y))
+        } else if let label = self.minMaxLabel, !label.isHidden {
+            label.isHidden = true
         }
         
         if xLegend, list.count >= 2 {
@@ -589,7 +731,7 @@ public class LineChartView: ChartView {
             var lastMaxX: CGFloat = -.greatestFiniteMagnitude
             for idx in indices {
                 let item = list[idx]
-                let str = self.legendDateFormatter.string(from: item.value.ts)
+                let str = ChartDateFormatters.timeString(from: item.value.ts)
                 let textWidth = str.widthOfString(usingFont: legendFont)
                 var x = item.point.x - textWidth / 2
                 x = max(0, min(x, self.frame.width - textWidth))
@@ -601,7 +743,7 @@ public class LineChartView: ChartView {
         }
         
         if yLegend {
-            let legendFont = NSFont.systemFont(ofSize: 9, weight: .light)
+            let legendFont = LineChartView.xLegendFont
             let legendAttributes: [NSAttributedString.Key: Any] = [
                 .font: legendFont,
                 .foregroundColor: (self.isDarkMode ? NSColor.white : NSColor.textColor).withAlphaComponent(0.5)
@@ -667,7 +809,7 @@ public class LineChartView: ChartView {
                 path.lineWidth = 2
                 path.stroke()
                 
-                let date = self.dateFormatter.string(from: nearest.value.ts)
+                let date = ChartDateFormatters.fullString(from: nearest.value.ts)
                 let roundedValue = Int(nearest.value.value.rounded(toPlaces: 2) * 100)
                 let strValue = "\(roundedValue)\(suffix)"
                 let value = toolTipFunc != nil ? toolTipFunc!(nearest.value) : strValue
@@ -1545,12 +1687,10 @@ public final class BatteryChartData {
 public class BatteryChartView: ChartView {
     private let history: BatteryChartData
     private var cursor: CGPoint? = nil
-    private let dateFormatter = DateFormatter()
     
     public init(frame: NSRect = .zero, history: BatteryChartData = BatteryChartData()) {
         self.history = history
         super.init(frame: frame, queueLabel: "eu.exelban.Stats.Charts.Battery")
-        self.dateFormatter.dateFormat = "HH:mm:ss"
     }
     
     required init?(coder: NSCoder) {
@@ -1617,7 +1757,7 @@ public class BatteryChartView: ChartView {
             let index = Int((cursor.x-plot.minX)/step)
             if let sample = columns[index] {
                 let status = sample.charging ? "Charging" : (sample.connected ? "Plugged in" : "On battery")
-                drawToolTip(self.bounds, cursor, value: "\(Int((sample.value*100).rounded()))% · \(localizedString(status))", subtitle: self.dateFormatter.string(from: sample.ts))
+                drawToolTip(self.bounds, cursor, value: "\(Int((sample.value*100).rounded()))% · \(localizedString(status))", subtitle: ChartDateFormatters.timeString(from: sample.ts))
             }
         }
     }
@@ -1676,15 +1816,12 @@ public class GridChartView: ChartView {
     private let history: GridChartData
     private let grid: (rows: Int, columns: Int)
     
-    private let dateFormatter = DateFormatter()
     private var cursor: NSPoint? = nil
     
     public init(frame: NSRect = .zero, grid: (rows: Int, columns: Int), history: GridChartData? = nil) {
         self.history = history ?? GridChartData(capacity: grid.rows * grid.columns)
         self.grid = grid
         super.init(frame: frame, queueLabel: "eu.exelban.Stats.Charts.Grid")
-        
-        self.dateFormatter.dateFormat = "HH:mm:ss"
         
         self.addTrackingArea(NSTrackingArea(
             rect: CGRect(x: 0, y: 0, width: self.frame.width, height: self.frame.height),
@@ -1734,7 +1871,7 @@ public class GridChartView: ChartView {
         }
         
         if let v = hovered, let c = cursor {
-            let text = self.dateFormatter.string(from: v.ts)
+            let text = ChartDateFormatters.timeString(from: v.ts)
             drawToolTip(self.bounds, c, value: text)
         }
     }
@@ -1821,7 +1958,6 @@ public class BarChartView: ChartView {
         context.saveGState()
         clipPath.addClip()
         
-        var list: [(value: Double, path: NSBezierPath)] = []
         var offset: CGFloat = 0
         
         for value in values {
@@ -1836,7 +1972,6 @@ public class BarChartView: ChartView {
             color.setFill()
             path.fill()
             
-            list.append((value: value.value, path: path))
             offset += segmentLength
         }
         

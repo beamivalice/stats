@@ -29,25 +29,70 @@ public struct Stack_t: KeyValue_p {
 }
 
 public class StackWidget: WidgetWrapper {
+    private static let oneRowFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+    private static let oneRowMonoFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+    private static let twoRowsFont = NSFont.systemFont(ofSize: 10, weight: .light)
+    private static let twoRowsMonoFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .light)
+    
+    private static func makeParagraphStyle(_ alignment: NSTextAlignment) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        return style
+    }
+    private static let leftStyle = makeParagraphStyle(.left)
+    private static let centerStyle = makeParagraphStyle(.center)
+    private static let rightStyle = makeParagraphStyle(.right)
+    
+    private static func paragraphStyle(for alignment: NSTextAlignment) -> NSParagraphStyle {
+        switch alignment {
+        case .center: return self.centerStyle
+        case .right: return self.rightStyle
+        default: return self.leftStyle
+        }
+    }
+    
     private var modeState: StackMode = .auto
     private var fixedSizeState: Bool = false
     private var monospacedFontState: Bool = false
     private var alignmentState: String = "left"
     
     private var values: [Stack_t] = []
+    private var hasDrawn: Bool = false
     private var stickyWidths: [String: CGFloat] = [:]
     private let textCache = WidgetTextCache(limit: 256)
     
     private var oneRowWidth: CGFloat = 45
     private var twoRowWidth: CGFloat = 32
     
-    private let orderTableView: OrderTableView = OrderTableView()
+    private var _orderTableView: OrderTableView? = nil
+    private func ensureOrderTableView() -> OrderTableView {
+        if let existing = self._orderTableView {
+            return existing
+        }
+        let table = OrderTableView()
+        table.getList = { [weak self] in
+            guard let self else { return [] }
+            return self.queue.sync { self.values }
+        }
+        table.setList = { [weak self] newList in
+            guard let self else { return }
+            self.queue.sync {
+                self.values = newList
+            }
+        }
+        table.reorderCallback = { [weak self] in
+            self?.display()
+        }
+        self._orderTableView = table
+        return table
+    }
     
     private var alignment: NSTextAlignment {
-        if let alignmentPair = Alignments.first(where: { $0.key == self.alignmentState }) {
-            return alignmentPair.additional as? NSTextAlignment ?? .left
+        switch self.alignmentState {
+        case "center": return .center
+        case "right": return .right
+        default: return .left
         }
-        return .left
     }
     
     public init(title: String, config: NSDictionary?, preview: Bool = false) {
@@ -74,19 +119,6 @@ public class StackWidget: WidgetWrapper {
             self.monospacedFontState = Store.shared.bool(key: "\(self.title)_\(self.type.rawValue)_monospacedFont", defaultValue: self.monospacedFontState)
             self.alignmentState = Store.shared.string(key: "\(self.title)_\(self.type.rawValue)_alignment", defaultValue: self.alignmentState)
         }
-        
-        self.orderTableView.getList = { [weak self] in
-            self?.values ?? []
-        }
-        self.orderTableView.setList = { [weak self] newList in
-            guard let self else { return }
-            self.queue.sync {
-                self.values = newList
-            }
-        }
-        self.orderTableView.reorderCallback = { [weak self] in
-            self?.display()
-        }
     }
     
     required init?(coder: NSCoder) {
@@ -98,9 +130,16 @@ public class StackWidget: WidgetWrapper {
         
         var values: [Stack_t] = []
         var mode: StackMode = .auto
+        var monospacedFontState: Bool = false
+        var fixedSizeState: Bool = false
+        var alignment: NSTextAlignment = .left
         self.queue.sync {
             values = self.values
             mode = self.modeState
+            monospacedFontState = self.monospacedFontState
+            fixedSizeState = self.fixedSizeState
+            alignment = self.alignment
+            self.hasDrawn = true
         }
         
         guard !values.isEmpty else {
@@ -121,9 +160,9 @@ public class StackWidget: WidgetWrapper {
                 
                 var width: CGFloat = 0
                 if mode == .auto && secondElement == nil {
-                    width += self.drawOneRow(x, firstElement)
+                    width += self.drawOneRow(x, firstElement, monospaced: monospacedFontState, fixedSize: fixedSizeState, alignment: alignment)
                 } else {
-                    width += self.drawTwoRows(x, firstElement, secondElement)
+                    width += self.drawTwoRows(x, firstElement, secondElement, monospaced: monospacedFontState, fixedSize: fixedSizeState, alignment: alignment)
                 }
                 
                 x += width
@@ -136,7 +175,7 @@ public class StackWidget: WidgetWrapper {
                 
                 i += 1
             case .oneRow:
-                let width = self.drawOneRow(x, values[i])
+                let width = self.drawOneRow(x, values[i], monospaced: monospacedFontState, fixedSize: fixedSizeState, alignment: alignment)
                 
                 x += width
                 totalWidth += width
@@ -156,31 +195,17 @@ public class StackWidget: WidgetWrapper {
         self.setWidth(totalWidth)
     }
     
-    private func drawOneRow(_ x: CGFloat, _ element: Stack_t) -> CGFloat {
-        var monospacedFontState: Bool = false
-        var fixedSizeState: Bool = false
-        var alignment: NSTextAlignment = .left
-        self.queue.sync {
-            monospacedFontState = self.monospacedFontState
-            fixedSizeState = self.fixedSizeState
-            alignment = self.alignment
-        }
-        
-        let entry = self.textCache.entry(element.value, key: "one|\(monospacedFontState)|\(alignment.rawValue)") {
-            let font: NSFont = monospacedFontState
-                ? NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-                : NSFont.systemFont(ofSize: 13, weight: .regular)
-            let style = NSMutableParagraphStyle()
-            style.alignment = alignment
-            return [
-                NSAttributedString.Key.font: font,
-                NSAttributedString.Key.foregroundColor: NSColor.textColor,
-                NSAttributedString.Key.paragraphStyle: style
+    private func drawOneRow(_ x: CGFloat, _ element: Stack_t, monospaced: Bool, fixedSize: Bool, alignment: NSTextAlignment) -> CGFloat {
+        let entry = self.textCache.entry(element.value, key: "one|\(monospaced)|\(alignment.rawValue)") {
+            [
+                .font: monospaced ? Self.oneRowMonoFont : Self.oneRowFont,
+                .foregroundColor: NSColor.textColor,
+                .paragraphStyle: Self.paragraphStyle(for: alignment)
             ]
         }
         
         var width: CGFloat = self.oneRowWidth
-        if !fixedSizeState {
+        if !fixedSize {
             let key = "one|\(element.key)"
             width = max(entry.width.rounded(.up) + 2, self.stickyWidths[key] ?? 0)
             self.stickyWidths[key] = width
@@ -192,28 +217,15 @@ public class StackWidget: WidgetWrapper {
         return width
     }
     
-    private func drawTwoRows(_ x: CGFloat, _ topElement: Stack_t, _ bottomElement: Stack_t?) -> CGFloat {
+    private func drawTwoRows(_ x: CGFloat, _ topElement: Stack_t, _ bottomElement: Stack_t?, monospaced: Bool, fixedSize: Bool, alignment: NSTextAlignment) -> CGFloat {
         let rowHeight: CGFloat = self.frame.height / 2
-        var monospacedFontState: Bool = false
-        var fixedSizeState: Bool = false
-        var alignment: NSTextAlignment = .left
-        self.queue.sync {
-            monospacedFontState = self.monospacedFontState
-            fixedSizeState = self.fixedSizeState
-            alignment = self.alignment
-        }
         
-        let key = "two|\(monospacedFontState)|\(alignment.rawValue)"
+        let key = "two|\(monospaced)|\(alignment.rawValue)"
         let attributes: () -> [NSAttributedString.Key: Any] = {
-            let font: NSFont = monospacedFontState
-                ? NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .light)
-                : NSFont.systemFont(ofSize: 10, weight: .light)
-            let style = NSMutableParagraphStyle()
-            style.alignment = alignment
-            return [
-                NSAttributedString.Key.font: font,
-                NSAttributedString.Key.foregroundColor: NSColor.textColor,
-                NSAttributedString.Key.paragraphStyle: style
+            [
+                .font: monospaced ? Self.twoRowsMonoFont : Self.twoRowsFont,
+                .foregroundColor: NSColor.textColor,
+                .paragraphStyle: Self.paragraphStyle(for: alignment)
             ]
         }
         
@@ -221,7 +233,7 @@ public class StackWidget: WidgetWrapper {
         let bottom = bottomElement.map { self.textCache.entry($0.value, key: key, attributes: attributes) }
         
         var width: CGFloat = self.twoRowWidth
-        if !fixedSizeState {
+        if !fixedSize {
             let key = "two|\(topElement.key)|\(bottomElement?.key ?? "")"
             width = max(max(20, max(top.width, bottom?.width ?? 0)).rounded(.up) + 2, self.stickyWidths[key] ?? 0)
             self.stickyWidths[key] = width
@@ -236,30 +248,84 @@ public class StackWidget: WidgetWrapper {
     }
     
     public func setValues(_ values: [Stack_t]) {
-        DispatchQueue.main.async(execute: {
-            var tableNeedsToBeUpdated: Bool = false
-            
-            self.queue.sync {
-                values.forEach { (p: Stack_t) in
-                    if let idx = self.values.firstIndex(where: { $0.key == p.key }) {
-                        self.values[idx].value = p.value
-                        return
+        let result: (changed: Bool, structureChanged: Bool) = self.queue.sync {
+            // Fast path: same count & keys in identical order (99%+ of ticks)
+            if self.values.count == values.count {
+                var sameOrder = true
+                var valueChanged = false
+                for i in 0..<values.count {
+                    if self.values[i].key != values[i].key {
+                        sameOrder = false
+                        break
                     }
-                    tableNeedsToBeUpdated = true
-                    self.values.append(p)
+                    if self.values[i].value != values[i].value {
+                        self.values[i].value = values[i].value
+                        valueChanged = true
+                    }
+                    if self.values[i].label != values[i].label {
+                        self.values[i].label = values[i].label
+                    }
+                }
+                if sameOrder {
+                    return (valueChanged || !self.hasDrawn, false)
                 }
                 
-                let diff = self.values.filter({ v in values.contains(where: { $0.key == v.key }) })
-                if diff.count != self.values.count {
-                    tableNeedsToBeUpdated = true
+                // Same key set in a different order (e.g. after user drag-reorder in OrderTableView)
+                var byKey: [String: Stack_t] = Dictionary(minimumCapacity: values.count)
+                for p in values {
+                    byKey[p.key] = p
                 }
-                self.values = diff.sorted(by: { $0.index < $1.index })
+                if byKey.count == self.values.count && self.values.allSatisfy({ byKey[$0.key] != nil }) {
+                    for i in 0..<self.values.count {
+                        if let incoming = byKey[self.values[i].key] {
+                            if self.values[i].value != incoming.value {
+                                self.values[i].value = incoming.value
+                                valueChanged = true
+                            }
+                            if self.values[i].label != incoming.label {
+                                self.values[i].label = incoming.label
+                            }
+                        }
+                    }
+                    return (valueChanged || !self.hasDrawn, false)
+                }
             }
             
-            if tableNeedsToBeUpdated {
-                self.orderTableView.update()
+            var structureChanged = false
+            var valueChanged = false
+            for p in values {
+                if let idx = self.values.firstIndex(where: { $0.key == p.key }) {
+                    if self.values[idx].value != p.value {
+                        self.values[idx].value = p.value
+                        valueChanged = true
+                    }
+                    if self.values[idx].label != p.label {
+                        self.values[idx].label = p.label
+                    }
+                } else {
+                    structureChanged = true
+                    self.values.append(p)
+                }
             }
-            self.needsDisplay = true
+            
+            let incomingKeys = Set(values.map { $0.key })
+            let diff = self.values.filter { incomingKeys.contains($0.key) }
+            if diff.count != self.values.count {
+                structureChanged = true
+            }
+            let indexed = diff.map { ($0, $0.index) }
+            self.values = indexed.sorted { $0.1 < $1.1 }.map { $0.0 }
+            return (structureChanged || valueChanged || !self.hasDrawn, structureChanged)
+        }
+        
+        guard result.changed || result.structureChanged else { return }
+        DispatchQueue.main.async(execute: {
+            if result.structureChanged {
+                self._orderTableView?.update()
+            }
+            if result.changed {
+                self.needsDisplay = true
+            }
         })
     }
     
@@ -292,7 +358,9 @@ public class StackWidget: WidgetWrapper {
         }
         view.addArrangedSubview(PreferencesSection(rows))
         
-        view.addArrangedSubview(self.orderTableView)
+        let table = self.ensureOrderTableView()
+        table.update()
+        view.addArrangedSubview(table)
         
         return view
     }

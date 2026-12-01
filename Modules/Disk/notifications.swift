@@ -32,7 +32,15 @@ class Notifications: NotificationsWrapper {
         
         self.utilizationState = Store.shared.bool(key: "\(self.module)_notifications_utilization_state", defaultValue: self.utilizationState)
         self.utilization = Store.shared.int(key: "\(self.module)_notifications_utilization_value", defaultValue: self.utilization)
-        
+    }
+    
+    internal static func hasConfiguredNotifications() -> Bool {
+        let m = ModuleType.disk.stringValue
+        return Store.shared.bool(key: "\(m)_notifications_utilization_state", defaultValue: false) ||
+            Store.shared.exist(key: "\(m)_notificationLevel")
+    }
+    
+    public override func loadUI() {
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Usage"), component: PreferencesSwitch(
                 action: self.toggleUtilization, state: self.utilizationState, with: StepperInput(self.utilization, callback: self.changeUtilization)

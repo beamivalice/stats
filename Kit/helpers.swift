@@ -150,28 +150,28 @@ public struct Units {
     }
     
     public func getReadableTuple(base: DataSizeBase = .byte, unit: String = NetworkSpeedUnitAuto) -> (String, String) {
-        let stringBase = base == .byte ? "B" : "b"
-        let multiplier: Double = base == .byte ? 1 : 8
+        let isByte = base == .byte
+        let multiplier: Double = isByte ? 1 : 8
         
-        if let fixedUnit = networkSpeedSizeUnit(from: unit), let speedPrefix = networkSpeedPrefix(from: unit) {
+        if unit != NetworkSpeedUnitAuto, let fixedUnit = networkSpeedSizeUnit(from: unit), let speedPrefix = networkSpeedPrefix(from: unit) {
             let value = self.toUnit(fixedUnit) * multiplier
-            return (self.formatSpeedValue(value), "\(speedPrefix)\(stringBase)/s")
+            return (self.formatSpeedValue(value), "\(speedPrefix)\(isByte ? "B" : "b")/s")
         }
         
         let value: Double = Double(self.bytes) * multiplier
         switch value {
         case ..<1_000:
-            return ("0", "K\(stringBase)/s")
+            return ("0", isByte ? "KB/s" : "Kb/s")
         case 1_000..<1_000_000:
-            return (String(format: "%.0f", value/1_000), "K\(stringBase)/s")
+            return (String(format: "%.0f", value/1_000), isByte ? "KB/s" : "Kb/s")
         case 1_000_000..<100_000_000:
-            return (String(format: "%.1f", value/1_000_000), "M\(stringBase)/s")
+            return (String(format: "%.1f", value/1_000_000), isByte ? "MB/s" : "Mb/s")
         case 100_000_000..<1_000_000_000:
-            return (String(format: "%.0f", value/1_000_000), "M\(stringBase)/s")
+            return (String(format: "%.0f", value/1_000_000), isByte ? "MB/s" : "Mb/s")
         case 1_000_000_000..<1_000_000_000_000:
-            return (String(format: "%.1f", value/1_000_000_000), "G\(stringBase)/s")
+            return (String(format: "%.1f", value/1_000_000_000), isByte ? "GB/s" : "Gb/s")
         default:
-            return (String(format: "%.1f", value/1_000_000_000_000), "T\(stringBase)/s")
+            return (String(format: "%.1f", value/1_000_000_000_000), isByte ? "TB/s" : "Tb/s")
         }
     }
     
@@ -806,30 +806,101 @@ public extension UnitTemperature {
         if let cached = self.systemCache {
             return cached
         }
-        let measureFormatter = MeasurementFormatter()
-        let measurement = Measurement(value: 0, unit: UnitTemperature.celsius)
-        let unit: UnitTemperature = measureFormatter.string(from: measurement).hasSuffix("C") ? .celsius : .fahrenheit
+        let unit: UnitTemperature
+        if let pref = CFPreferencesCopyAppValue("AppleTemperatureUnit" as CFString, kCFPreferencesAnyApplication) as? String {
+            unit = pref == "Fahrenheit" ? .fahrenheit : .celsius
+        } else {
+            let id = Locale.current.identifier.lowercased()
+            if id.contains("mu=celsius") {
+                unit = .celsius
+            } else if id.contains("mu=fahrenhe") {
+                unit = .fahrenheit
+            } else if #available(macOS 13, *) {
+                let region = Locale.current.region?.identifier ?? ""
+                let isFahrenheitRegion = Locale.current.measurementSystem == .us || region == "BS" || region == "KY" || region == "PW" || region == "BZ"
+                unit = isFahrenheitRegion ? .fahrenheit : .celsius
+            } else {
+                unit = Locale.current.usesMetricSystem ? .celsius : .fahrenheit
+            }
+        }
         self.systemCache = unit
         return unit
     }
     
     static var current: UnitTemperature {
         let stringUnit: String = Store.shared.string(key: "temperature_units", defaultValue: "system")
-        var unit = UnitTemperature.system
-        if stringUnit != "system" {
+        switch stringUnit {
+        case "celsius":
+            return .celsius
+        case "fahrenheit":
+            return .fahrenheit
+        case "system":
+            return UnitTemperature.system
+        default:
             if let value = TemperatureUnits.first(where: { $0.key == stringUnit }), let temperatureUnit = value.additional as? UnitTemperature {
-                unit = temperatureUnit
+                return temperatureUnit
             }
+            return UnitTemperature.system
         }
-        return unit
     }
 }
 
 public func temperature(_ value: Double, defaultUnit: UnitTemperature = UnitTemperature.celsius, fractionDigits: Int = 0) -> String {
-    var measurement = Measurement(value: value, unit: defaultUnit)
-    measurement.convert(to: UnitTemperature.current)
+    let targetUnit = UnitTemperature.current
+    let converted: Double
+    if defaultUnit === targetUnit || defaultUnit == targetUnit {
+        converted = value
+    } else if defaultUnit == .celsius && targetUnit == .fahrenheit {
+        converted = value * 1.8 + 32.0
+    } else if defaultUnit == .celsius && targetUnit == .kelvin {
+        converted = value + 273.15
+    } else if defaultUnit == .fahrenheit && targetUnit == .celsius {
+        converted = (value - 32.0) / 1.8
+    } else if defaultUnit == .fahrenheit && targetUnit == .kelvin {
+        converted = (value - 32.0) / 1.8 + 273.15
+    } else if defaultUnit == .kelvin && targetUnit == .celsius {
+        converted = value - 273.15
+    } else if defaultUnit == .kelvin && targetUnit == .fahrenheit {
+        converted = (value - 273.15) * 1.8 + 32.0
+    } else {
+        var measurement = Measurement(value: value, unit: defaultUnit)
+        measurement.convert(to: targetUnit)
+        return FormatterCache.shared.temperature(measurement, fractionDigits: fractionDigits)
+    }
     
-    return FormatterCache.shared.temperature(measurement, fractionDigits: fractionDigits)
+    let suffix: String
+    if targetUnit == .celsius {
+        suffix = "°C"
+    } else if targetUnit == .fahrenheit {
+        suffix = "°F"
+    } else if targetUnit == .kelvin {
+        suffix = " K"
+    } else {
+        return FormatterCache.shared.temperature(Measurement(value: converted, unit: targetUnit), fractionDigits: fractionDigits)
+    }
+    
+    guard converted.isFinite, abs(converted) < 999.5 else {
+        return FormatterCache.shared.temperature(Measurement(value: converted, unit: targetUnit), fractionDigits: fractionDigits)
+    }
+    
+    switch fractionDigits {
+    case 0:
+        let rounded = Int(converted.rounded(.toNearestOrEven))
+        return "\(rounded)\(suffix)"
+    case 1:
+        let scaled = Int((converted * 10.0).rounded(.toNearestOrEven))
+        let sign = scaled < 0 ? "-" : ""
+        let absScaled = scaled < 0 ? -scaled : scaled
+        return "\(sign)\(absScaled / 10).\(absScaled % 10)\(suffix)"
+    case 2:
+        let scaled = Int((converted * 100.0).rounded(.toNearestOrEven))
+        let sign = scaled < 0 ? "-" : ""
+        let absScaled = scaled < 0 ? -scaled : scaled
+        let frac = absScaled % 100
+        return frac < 10 ? "\(sign)\(absScaled / 100).0\(frac)\(suffix)" : "\(sign)\(absScaled / 100).\(frac)\(suffix)"
+    default:
+        return FormatterCache.shared.temperature(Measurement(value: converted, unit: targetUnit), fractionDigits: fractionDigits)
+    }
 }
 
 public func sysctlByName(_ name: String) -> Int64 {
@@ -1027,7 +1098,10 @@ public class SMCHelper {
     }
     
     private var legacyIsInstalled: Bool {
-        syncShell("ls /Library/PrivilegedHelperTools/").contains(self.id)
+        if FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/\(self.id)") {
+            return true
+        }
+        return (try? FileManager.default.contentsOfDirectory(atPath: "/Library/PrivilegedHelperTools"))?.contains(where: { $0.contains(self.id) }) ?? false
     }
     
     private var connection: NSXPCConnection? = nil
@@ -1877,24 +1951,33 @@ public class PreferencesSwitch: NSStackView {
     }
 }
 
-public class HelpHUD: NSPanel {
+public class HelpHUD {
     private let text: String
+    private let origin: CGPoint
+    private let size: CGSize
+    private var panel: NSPanel?
     
     public init(_ text: String, origin: CGPoint = CGPoint(x: 0, y: 0), size: CGSize = CGSize(width: 420, height: 300)) {
         self.text = text
-        super.init(
-            contentRect: NSRect(origin: origin, size: size),
-            styleMask: [.hudWindow, .utilityWindow, .titled, .closable],
-            backing: .buffered, defer: false
-        )
-        self.isFloatingPanel = true
-        self.isMovableByWindowBackground = true
-        self.level = .floating
-        self.title = "Help"
+        self.origin = origin
+        self.size = size
     }
     
     public func show() {
-        if self.contentView as? WKWebView == nil {
+        let panel: NSPanel
+        if let existing = self.panel {
+            panel = existing
+        } else {
+            panel = NSPanel(
+                contentRect: NSRect(origin: self.origin, size: self.size),
+                styleMask: [.hudWindow, .utilityWindow, .titled, .closable],
+                backing: .buffered, defer: true
+            )
+            panel.isFloatingPanel = true
+            panel.isMovableByWindowBackground = true
+            panel.level = .floating
+            panel.title = "Help"
+            
             let webView = WKWebView()
             webView.underPageBackgroundColor = .clear
             let style = """
@@ -1909,11 +1992,16 @@ public class HelpHUD: NSPanel {
             }
             """
             webView.loadHTMLString("<html><head><style>\(style)</style></head><body>\(self.text)</body></html>", baseURL: nil)
-            self.contentView = webView
+            panel.contentView = webView
+            self.panel = panel
         }
         
-        self.makeKeyAndOrderFront(self)
-        self.center()
+        panel.makeKeyAndOrderFront(self)
+        panel.center()
+    }
+    
+    public func close() {
+        self.panel?.close()
     }
 }
 

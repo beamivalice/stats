@@ -32,7 +32,15 @@ class Notifications: NotificationsWrapper {
         
         self.usageState = Store.shared.bool(key: "\(self.module)_notifications_usage_state", defaultValue: self.usageState)
         self.usageLevel = Store.shared.int(key: "\(self.module)_notifications_usage_value", defaultValue: self.usageLevel)
-        
+    }
+    
+    internal static func hasConfiguredNotifications() -> Bool {
+        let m = ModuleType.GPU.stringValue
+        return Store.shared.bool(key: "\(m)_notifications_usage_state", defaultValue: false) ||
+            Store.shared.exist(key: "\(m)_notifications_usage")
+    }
+    
+    public override func loadUI() {
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Usage"), component: PreferencesSwitch(
                 action: self.toggleUsage, state: self.usageState,

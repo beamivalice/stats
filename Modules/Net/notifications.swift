@@ -42,6 +42,9 @@ class Notifications: NotificationsWrapper {
     private var localIPInit: Bool = false
     private var publicIPInit: Bool = false
     private var wifiInit: Bool = false
+    private var uiBuilt: Bool = false
+    
+    public var connectionStateCallback: (() -> Void) = {}
     
     public init(_ module: ModuleType) {
         super.init(module, [self.connectionID, self.interfaceID, self.localID, self.publicID, self.wifiID])
@@ -52,7 +55,12 @@ class Notifications: NotificationsWrapper {
         self.localIPState = Store.shared.bool(key: "\(self.module)_notifications_localIP_state", defaultValue: self.localIPState)
         self.publicIPState = Store.shared.bool(key: "\(self.module)_notifications_publicIP_state", defaultValue: self.publicIPState)
         self.wifiState = Store.shared.bool(key: "\(self.module)_notifications_wifi_state", defaultValue: self.wifiState)
-        
+    }
+    
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard self.window != nil, !self.uiBuilt else { return }
+        self.uiBuilt = true
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Status"), component: PreferencesSwitch(
                 action: self.toggleConnectionState, state: self.connectionState, with: StepperInput(
@@ -206,6 +214,7 @@ class Notifications: NotificationsWrapper {
     @objc private func toggleConnectionState(_ sender: NSControl) {
         self.connectionState = controlState(sender)
         Store.shared.set(key: "\(self.module)_notifications_connection_state", value: self.connectionState)
+        self.connectionStateCallback()
     }
     @objc private func changeWidgetConnectionThreshold(_ newValue: Int) {
         self.connectionThreshold = newValue

@@ -154,6 +154,7 @@ public class Portal: PortalWrapper {
     internal func activityCallback(_ value: drive) {
         DispatchQueue.main.async(execute: {
             self.chart?.addValue(upload: Double(value.activity.write), download: Double(value.activity.read))
+            guard self.window?.isVisible ?? false else { return }
             
             self.writeField?.stringValue = Units(bytes: value.activity.write).getReadableSpeed(base: self.base, unit: self.speedUnit)
             self.readField?.stringValue = Units(bytes: value.activity.read).getReadableSpeed(base: self.base, unit: self.speedUnit)

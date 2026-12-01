@@ -78,7 +78,7 @@ public class DB {
     public static let shared = DB()
     
     private var lldb: LLDB? = nil
-    private let queue = DispatchQueue(label: "eu.exelban.db")
+    private let valuesLock = NSLock()
     private let ttl: Int = 60*60
     
     private let historyQueue = DispatchQueue(label: "eu.exelban.db.history")
@@ -90,14 +90,31 @@ public class DB {
     
     public var _writeTS: [String: Date] = [:]
     public var writeTS: [String: Date] {
-        get { self.queue.sync { self._writeTS } }
-        set { self.queue.sync { self._writeTS = newValue } }
+        get {
+            self.valuesLock.lock()
+            defer { self.valuesLock.unlock() }
+            return self._writeTS
+        }
+        set {
+            self.valuesLock.lock()
+            defer { self.valuesLock.unlock() }
+            self._writeTS = newValue
+        }
     }
     
     private var _values: [String: Codable] = [:]
+    private var dirtyKeys: Set<String> = []
     public var values: [String: Codable] {
-        get { self.queue.sync { self._values } }
-        set { self.queue.sync { self._values = newValue } }
+        get {
+            self.valuesLock.lock()
+            defer { self.valuesLock.unlock() }
+            return self._values
+        }
+        set {
+            self.valuesLock.lock()
+            defer { self.valuesLock.unlock() }
+            self._values = newValue
+        }
     }
     
     init() {
@@ -109,7 +126,9 @@ public class DB {
             try? fileManager.createDirectory(at: path, withIntermediateDirectories: true, attributes: nil)
             if let lldb = LLDB(path.appendingPathComponent("lldb").path) {
                 self.lldb = lldb
-                self.startHistoryTimer()
+                self.historyQueue.async { [weak self] in
+                    self?.cleanupHistory()
+                }
                 return
             }
         }
@@ -124,29 +143,47 @@ public class DB {
     
     public func setup<T: Codable>(_ type: T.Type, _ key: String) {
         self.clean(key)
-        if let raw = self.lldb?.findOne(key), let value = try? JSONDecoder().decode(type, from: Data(raw.utf8)) {
-            self.queue.sync { self._values[key] = value }
+        if let raw = self.lldb?.findOne(key), !raw.isEmpty, let value = try? JSONDecoder().decode(type, from: Data(raw.utf8)) {
+            self.valuesLock.lock()
+            self._values[key] = value
+            self.valuesLock.unlock()
         }
     }
     
+    public func cache(key: String, value: Codable) {
+        self.valuesLock.lock()
+        self._values[key] = value
+        self.dirtyKeys.insert(key)
+        self.valuesLock.unlock()
+    }
+    
     public func insert(key: String, value: Codable, force: Bool = false) {
-        let str: String? = self.queue.sync {
-            self._values[key] = value
-            let now = Date()
-            if !force, let ts = self._writeTS[key], (now.timeIntervalSince1970-ts.timeIntervalSince1970) < 30 {
-                return nil
-            }
-            guard let blobData = try? JSONEncoder().encode(value), let str = String(data: blobData, encoding: .utf8) else { return nil }
+        let now = Date()
+        let shouldWrite: Bool
+        self.valuesLock.lock()
+        self._values[key] = value
+        if force {
             self._writeTS[key] = now
-            return str
+            self.dirtyKeys.remove(key)
+            shouldWrite = true
+        } else if let ts = self._writeTS[key], (now.timeIntervalSince1970 - ts.timeIntervalSince1970) < 30 {
+            self.dirtyKeys.insert(key)
+            shouldWrite = false
+        } else {
+            self._writeTS[key] = now
+            self.dirtyKeys.remove(key)
+            shouldWrite = true
         }
-        guard let str else { return }
+        self.valuesLock.unlock()
         
+        guard shouldWrite, let blobData = try? JSONEncoder().encode(value), let str = String(data: blobData, encoding: .utf8) else { return }
         self.lldb?.insert(key, value: str)
     }
     
     public func findOne<T: Decodable>(_ dynamicType: T.Type, key: String) -> T? {
-        return self.values[key] as? T
+        self.valuesLock.lock()
+        defer { self.valuesLock.unlock() }
+        return self._values[key] as? T
     }
     
     public func recordHistory<T: Encodable>(key: String, value: T, at: Date = Date(), duration: TimeInterval = 1) {
@@ -158,6 +195,9 @@ public class DB {
         self.historyValues(object, path: "", values: &values)
         
         self.historyQueue.async {
+            if self.historyTimer == nil {
+                self.startHistoryTimerLocked()
+            }
             let cutoff = Date().addingTimeInterval(-self.historyRetention)
             var start = max(at.addingTimeInterval(-min(duration, self.historyRetention)), cutoff)
             guard start < at else { return }
@@ -205,8 +245,37 @@ public class DB {
     }
     
     public func flush() {
+        self.persistValues()
         self.historyQueue.sync {
-            self.persistHistory()
+            if !self.historyBuckets.isEmpty {
+                self.persistHistory()
+            }
+        }
+    }
+    
+    private func persistValues() {
+        var snapshot: [String: Codable] = [:]
+        self.valuesLock.lock()
+        let keys = self.dirtyKeys
+        self.dirtyKeys.removeAll(keepingCapacity: true)
+        for key in keys {
+            if let value = self._values[key] {
+                snapshot[key] = value
+            }
+        }
+        self.valuesLock.unlock()
+        
+        guard !snapshot.isEmpty else { return }
+        let encoder = JSONEncoder()
+        var batch: [String: String] = [:]
+        batch.reserveCapacity(snapshot.count)
+        for (key, value) in snapshot {
+            if let blobData = try? encoder.encode(value), let str = String(data: blobData, encoding: .utf8) {
+                batch[key] = str
+            }
+        }
+        if !batch.isEmpty {
+            self.lldb?.insertMany(batch)
         }
     }
     
@@ -304,7 +373,7 @@ public class DB {
         }
     }
     
-    private func startHistoryTimer() {
+    private func startHistoryTimerLocked() {
         let timer = DispatchSource.makeTimerSource(queue: self.historyQueue)
         timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
@@ -312,13 +381,10 @@ public class DB {
         }
         timer.resume()
         self.historyTimer = timer
-        self.historyQueue.async { [weak self] in
-            self?.cleanupHistory()
-        }
     }
     
     private func clean(_ key: String) {
-        guard let keys = self.lldb?.keys(key) as? [String] else { return }
+        guard let keys = self.lldb?.keys(key) as? [String], !keys.isEmpty else { return }
         let maxLiveTS = Date().currentTimeSeconds() - self.ttl
         var toDeleteKeys: [String] = []
         
@@ -328,7 +394,9 @@ public class DB {
             }
         }
         
-        self.lldb?.deleteMany(toDeleteKeys)
+        if !toDeleteKeys.isEmpty {
+            self.lldb?.deleteMany(toDeleteKeys)
+        }
     }
     
     private func historyPrefix(_ key: String) -> String {

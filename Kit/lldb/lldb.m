@@ -11,10 +11,9 @@
 
 #import "lldb.h"
 
-#include <iostream>
-#include <sstream>
 #include <string>
 
+#import <cache.h>
 #import <db.h>
 #import <write_batch.h>
 
@@ -22,11 +21,14 @@ using namespace std;
 
 @implementation LLDB {
     leveldb::DB *db;
+    leveldb::Cache *blockCache;
 }
 
 - (instancetype) init:(NSString *) name {
     self = [super init];
     if (self) {
+        self->db = nullptr;
+        self->blockCache = nullptr;
         bool status = [self createDB:name];
         if (!status) {
             return nil;
@@ -38,8 +40,16 @@ using namespace std;
 -(bool)createDB:(NSString *) path {
     leveldb::Options options;
     options.create_if_missing = true;
+    options.write_buffer_size = 256 * 1024;
+    options.max_open_files = 32;
+    self->blockCache = leveldb::NewLRUCache(512 * 1024);
+    options.block_cache = self->blockCache;
+    options.reuse_logs = true;
     leveldb::Status status = leveldb::DB::Open(options, [path UTF8String], &self->db);
     if (false == status.ok()) {
+        delete self->blockCache;
+        self->blockCache = nullptr;
+        self->db = nullptr;
         NSLog(@"ERROR: Unable to open/create database: %s", status.ToString().c_str());
         return false;
     }
@@ -47,6 +57,9 @@ using namespace std;
 }
 
 -(NSArray *)keys:(NSString *)key {
+    if (self->db == nullptr || key == nil) {
+        return @[];
+    }
     leveldb::ReadOptions readOptions;
     readOptions.fill_cache = false;
     leveldb::Iterator *it = db->NewIterator(readOptions);
@@ -54,8 +67,11 @@ using namespace std;
     NSMutableArray *array = [[NSMutableArray alloc] init];
     
     for (it->Seek(slice); it->Valid() && it->key().starts_with(slice); it->Next()) {
-        NSString *value = [[NSString alloc] initWithCString:it->key().ToString().c_str() encoding: NSUTF8StringEncoding];
-        [array addObject:value];
+        leveldb::Slice k = it->key();
+        NSString *value = [[NSString alloc] initWithBytes:k.data() length:k.size() encoding:NSUTF8StringEncoding];
+        if (value != nil) {
+            [array addObject:value];
+        }
     }
     delete it;
     
@@ -63,19 +79,22 @@ using namespace std;
 }
 
 -(bool)insert:(NSString *)key value:(NSString *)value {
-    ostringstream keyStream;
-    keyStream << key.UTF8String;
-    
-    ostringstream valueStream;
-    valueStream << value.UTF8String;
-    
+    if (self->db == nullptr || key == nil || value == nil) {
+        return false;
+    }
     leveldb::WriteOptions writeOptions;
-    leveldb::Status s = self->db->Put(writeOptions, keyStream.str(), valueStream.str());
+    leveldb::Status s = self->db->Put(writeOptions, leveldb::Slice(key.UTF8String), leveldb::Slice(value.UTF8String));
     
     return s.ok();
 }
 
 -(bool)insertMany:(NSDictionary<NSString *, NSString *> *)values {
+    if (self->db == nullptr) {
+        return false;
+    }
+    if (values.count == 0) {
+        return true;
+    }
     leveldb::WriteBatch batch;
     for (NSString *key in values) {
         NSString *value = values[key];
@@ -89,28 +108,33 @@ using namespace std;
 }
 
 -(NSString *)findOne:(NSString *)key {
-    ostringstream keyStream;
-    keyStream << key.UTF8String;
-    
+    if (self->db == nullptr || key == nil) {
+        return nil;
+    }
     leveldb::ReadOptions readOptions;
     string value;
-    leveldb::Status s = self->db->Get(readOptions, keyStream.str(), &value);
+    leveldb::Status s = self->db->Get(readOptions, leveldb::Slice(key.UTF8String), &value);
+    if (!s.ok()) {
+        return nil;
+    }
     
-    NSString *nsstr = [[NSString alloc] initWithUTF8String:value.c_str()];
+    NSString *nsstr = [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding];
     
     return [nsstr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 }
 
 -(NSString *)findLast:(NSString *)prefix {
+    if (self->db == nullptr || prefix == nil) {
+        return nil;
+    }
     leveldb::ReadOptions readOptions;
     leveldb::Iterator *it = db->NewIterator(readOptions);
     leveldb::Slice slice = leveldb::Slice(prefix.UTF8String);
-    NSString *value;
-    
-    it->SeekToLast();
+    NSString *value = nil;
     
     for (it->SeekToLast(); it->Valid() && it->key().starts_with(slice);) {
-        value = [[NSString alloc] initWithCString:it->value().ToString().c_str() encoding:[NSString defaultCStringEncoding]];
+        leveldb::Slice v = it->value();
+        value = [[NSString alloc] initWithBytes:v.data() length:v.size() encoding:[NSString defaultCStringEncoding]];
         break;
     }
     delete it;
@@ -119,14 +143,20 @@ using namespace std;
 }
 
 -(NSArray *)findMany:(NSString *)prefix {
+    if (self->db == nullptr || prefix == nil) {
+        return @[];
+    }
     leveldb::ReadOptions readOptions;
     leveldb::Iterator *it = db->NewIterator(readOptions);
     leveldb::Slice slice = leveldb::Slice(prefix.UTF8String);
     NSMutableArray *array = [[NSMutableArray alloc] init];
     
     for (it->Seek(slice); it->Valid() && it->key().starts_with(slice); it->Next()) {
-        NSString *value = [[NSString alloc] initWithCString:it->value().ToString().c_str() encoding:[NSString defaultCStringEncoding]];
-        [array addObject:value];
+        leveldb::Slice v = it->value();
+        NSString *value = [[NSString alloc] initWithBytes:v.data() length:v.size() encoding:[NSString defaultCStringEncoding]];
+        if (value != nil) {
+            [array addObject:value];
+        }
     }
     delete it;
     
@@ -134,6 +164,9 @@ using namespace std;
 }
 
 -(NSDictionary<NSString *, NSString *> *)findRange:(NSString *)prefix from:(NSString *)start to:(NSString *)end {
+    if (self->db == nullptr || prefix == nil || start == nil || end == nil) {
+        return nil;
+    }
     leveldb::ReadOptions readOptions;
     leveldb::Iterator *it = db->NewIterator(readOptions);
     leveldb::Slice prefixSlice = leveldb::Slice(prefix.UTF8String);
@@ -141,8 +174,10 @@ using namespace std;
     NSMutableDictionary *values = [[NSMutableDictionary alloc] init];
     
     for (it->Seek(leveldb::Slice(start.UTF8String)); it->Valid() && it->key().starts_with(prefixSlice) && it->key().compare(endSlice) < 0; it->Next()) {
-        NSString *key = [[NSString alloc] initWithCString:it->key().ToString().c_str() encoding:NSUTF8StringEncoding];
-        NSString *value = [[NSString alloc] initWithCString:it->value().ToString().c_str() encoding:NSUTF8StringEncoding];
+        leveldb::Slice k = it->key();
+        leveldb::Slice v = it->value();
+        NSString *key = [[NSString alloc] initWithBytes:k.data() length:k.size() encoding:NSUTF8StringEncoding];
+        NSString *value = [[NSString alloc] initWithBytes:v.data() length:v.size() encoding:NSUTF8StringEncoding];
         if (key == nil || value == nil) {
             delete it;
             return nil;
@@ -156,19 +191,25 @@ using namespace std;
 }
 
 -(bool)deleteOne:(NSString *)key {
-    ostringstream keySream;
-    keySream << key.UTF8String;
-    
+    if (self->db == nullptr || key == nil) {
+        return false;
+    }
     leveldb::WriteOptions writeOptions;
-    leveldb::Status s = self->db->Delete(writeOptions, keySream.str());
+    leveldb::Status s = self->db->Delete(writeOptions, leveldb::Slice(key.UTF8String));
     
     return s.ok();
 }
 
 -(bool)deleteMany:(NSArray*)keys {
+    if (self->db == nullptr) {
+        return false;
+    }
+    if ([keys count] == 0) {
+        return true;
+    }
     leveldb::WriteBatch batch;
     
-    for (int i=0; i <[keys count]; i++) {
+    for (NSUInteger i = 0; i < [keys count]; i++) {
         NSString *key = [keys objectAtIndex:i];
         leveldb::Slice slice = leveldb::Slice(key.UTF8String);
         batch.Delete(slice);
@@ -179,6 +220,9 @@ using namespace std;
 }
 
 -(bool)deleteBefore:(NSString *)prefix timestamp:(NSString *)timestamp {
+    if (self->db == nullptr || prefix == nil || timestamp == nil) {
+        return false;
+    }
     leveldb::ReadOptions readOptions;
     readOptions.fill_cache = false;
     leveldb::Iterator *it = db->NewIterator(readOptions);
@@ -216,7 +260,18 @@ using namespace std;
 }
 
 -(void)close {
-    delete self->db;
+    if (self->db != nullptr) {
+        delete self->db;
+        self->db = nullptr;
+    }
+    if (self->blockCache != nullptr) {
+        delete self->blockCache;
+        self->blockCache = nullptr;
+    }
+}
+
+-(void)dealloc {
+    [self close];
 }
 
 @end

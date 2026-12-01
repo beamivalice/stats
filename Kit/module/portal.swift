@@ -20,14 +20,14 @@ open class PortalWrapper: NSStackView, Portal_p {
     public var name: String
     public var height: CGFloat
     
-    private let header: PortalHeader
+    private var header: PortalHeader?
     public let body: NSStackView
+    private var loaded: Bool = false
     
     public init(_ type: ModuleType, height: CGFloat = 100) {
         self.name = type.stringValue
         self.height = 20 + Constants.Popup.spacing + height
         
-        self.header = PortalHeader(type.stringValue)
         self.body = {
             let view = NSStackView()
             
@@ -50,8 +50,27 @@ open class PortalWrapper: NSStackView, Portal_p {
         self.orientation = .vertical
         self.alignment = .width
         self.spacing = Constants.Popup.spacing
+    }
+    
+    required public init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    open override func viewWillMove(toSuperview newSuperview: NSView?) {
+        super.viewWillMove(toSuperview: newSuperview)
+        if newSuperview != nil {
+            self.ensureLoaded()
+        }
+    }
+    
+    public final func ensureLoaded() {
+        guard !self.loaded else { return }
+        self.loaded = true
         
-        self.addArrangedSubview(self.header)
+        let header = PortalHeader(self.name)
+        self.header = header
+        
+        self.addArrangedSubview(header)
         self.addArrangedSubview(self.body)
         
         self.load()
@@ -61,13 +80,9 @@ open class PortalWrapper: NSStackView, Portal_p {
         }
         
         self.heightAnchor.constraint(equalToConstant: self.height).isActive = true
-        self.header.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
+        header.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
         self.body.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
         self.body.bottomAnchor.constraint(equalTo: self.bottomAnchor).isActive = true
-    }
-    
-    required public init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
     }
     
     open func load() {

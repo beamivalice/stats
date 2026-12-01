@@ -34,7 +34,19 @@ class Notifications: NotificationsWrapper {
         
         self.lowLevel = Store.shared.string(key: "\(self.module)_notifications_low", defaultValue: self.lowLevel)
         self.highLevel = Store.shared.string(key: "\(self.module)_notifications_high", defaultValue: self.highLevel)
-        
+    }
+    
+    internal static func hasConfiguredNotifications() -> Bool {
+        let m = ModuleType.battery.stringValue
+        if !Store.shared.string(key: "\(m)_notifications_low", defaultValue: "").isEmpty ||
+           !Store.shared.string(key: "\(m)_notifications_high", defaultValue: "").isEmpty {
+            return true
+        }
+        return Store.shared.exist(key: "\(m)_lowLevelNotification") ||
+            Store.shared.exist(key: "\(m)_highLevelNotification")
+    }
+    
+    public override func loadUI() {
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Low level notification"), component: self.selectView(
                 action: #selector(self.changeLowLevel),

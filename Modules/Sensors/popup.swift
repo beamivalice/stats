@@ -14,14 +14,30 @@ import Kit
 
 internal class Popup: PopupWrapper {
     private var list: [String: NSView] = [:]
+    private let historyLock = NSLock()
     private var chartHistory: [String: LineChartData] = [:]
     private var fanViews: [String: FanView] = [:]
+    
+    private let stateLock = NSLock()
+    private var _isContentLoaded: Bool = false
+    private var _isVisible: Bool = false
+    private var _pendingSensors: [Sensor_p]? = nil
+    private var _popupDisabledKeys: Set<String> = []
+    private var _unknownSensorsEnabled: Bool = false
+    private var _lastIdlePolledKeys: Set<String> = []
+    
+    internal var isVisible: Bool {
+        self.stateLock.lock()
+        defer { self.stateLock.unlock() }
+        return self._isVisible
+    }
+    internal var onVisibilityChange: ((Bool) -> Void)? = nil
     
     private var unknownSensorsState: Bool { Store.shared.bool(key: "Sensors_unknown", defaultValue: false) }
     private var fanValueState: FanValue = .percentage
     
     private var sensors: [Sensor_p] = []
-    private let settingsView: NSStackView = NSStackView()
+    private var settingsView: NSStackView? = nil
     private var settingsLoaded: Bool = false
     private let sensorsCache = PopupCache<[Sensor_p]>()
     
@@ -34,28 +50,12 @@ internal class Popup: PopupWrapper {
         super.init(ModuleType.sensors, frame: NSRect( x: 0, y: 0, width: Constants.Popup.width, height: 0))
         
         self.fanValueState = FanValue(rawValue: Store.shared.string(key: "Sensors_popup_fanValue", defaultValue: self.fanValueState.rawValue)) ?? .percentage
+        self._unknownSensorsEnabled = self.unknownSensorsState
         
         self.orientation = .vertical
         self.spacing = 0
         self.translatesAutoresizingMaskIntoConstraints = false
         
-        self.settingsView.orientation = .vertical
-        self.settingsView.spacing = Constants.Settings.margin
-        
-        self.settingsView.addArrangedSubview(PreferencesSection([
-            PreferencesRow(localizedString("Keyboard shortcut"), component: KeyboardShartcutView(
-                callback: self.setKeyboardShortcut,
-                value: self.keyboardShortcut
-            ))
-        ]))
-        
-        self.settingsView.addArrangedSubview(PreferencesSection([
-            PreferencesRow(localizedString("Fan value"), component: self.selectView(
-                action: #selector(self.toggleFanValue),
-                items: FanValues,
-                selected: self.fanValueState.rawValue
-            ))
-        ]))
         #if arch(arm64)
         NotificationCenter.default.addObserver(self, selector: #selector(self.checkFanModesAndResetFtst), name: .checkFanModes, object: nil)
         #endif
@@ -78,13 +78,54 @@ internal class Popup: PopupWrapper {
         fatalError("init(coder:) has not been implemented")
     }
     
+    private func setVisibilityState(_ visible: Bool) {
+        self.stateLock.lock()
+        let changed = self._isVisible != visible
+        self._isVisible = visible
+        self.stateLock.unlock()
+        if changed {
+            self.onVisibilityChange?(visible)
+        }
+    }
+    
+    private func drainPendingSensors() {
+        self.stateLock.lock()
+        let pending = self._pendingSensors
+        self._pendingSensors = nil
+        self.stateLock.unlock()
+        if let pending {
+            self.sensors = pending
+            self.sensorsCache.value = pending
+        }
+    }
+    
     public override func loadContent() {
+        self.drainPendingSensors()
+        self.stateLock.lock()
+        self._isContentLoaded = true
+        self.stateLock.unlock()
+        self.setVisibilityState(true)
         self.setup(reload: true)
     }
     
     public override func unloadContent() {
+        self.stateLock.lock()
+        self._isContentLoaded = false
+        let idleKeys = self._lastIdlePolledKeys
+        let disabledKeys = self._popupDisabledKeys
+        self.stateLock.unlock()
+        
+        self.setVisibilityState(false)
         self.fanViews.values.forEach { $0.unloadContent() }
         self.list.removeAll()
+        
+        self.historyLock.lock()
+        if idleKeys.isEmpty {
+            self.chartHistory.removeAll()
+        } else {
+            self.chartHistory = self.chartHistory.filter { idleKeys.contains($0.key) && !disabledKeys.contains($0.key) }
+        }
+        self.historyLock.unlock()
     }
     
     internal func setup(_ values: [Sensor_p]? = nil, reload: Bool = false) {
@@ -92,8 +133,28 @@ internal class Popup: PopupWrapper {
         let fans = values.filter({ $0.type == .fan && $0.popupState })
         if !reload {
             self.sensors = values
-            let keys = Set(values.map { $0.key })
-            self.chartHistory = self.chartHistory.filter { keys.contains($0.key) }
+            let unknownEnabled = self.unknownSensorsState
+            var disabledKeys = Set<String>()
+            var validKeys = Set<String>()
+            validKeys.reserveCapacity(values.count)
+            for s in values {
+                if !unknownEnabled && s.group == .unknown { continue }
+                if s.popupState {
+                    validKeys.insert(s.key)
+                } else {
+                    disabledKeys.insert(s.key)
+                }
+            }
+            self.stateLock.lock()
+            self._unknownSensorsEnabled = unknownEnabled
+            self._popupDisabledKeys = disabledKeys
+            self._pendingSensors = nil
+            self.stateLock.unlock()
+            
+            self.historyLock.lock()
+            self.chartHistory = self.chartHistory.filter { validKeys.contains($0.key) }
+            self.historyLock.unlock()
+            
             if self.settingsLoaded { self.loadSettings() }
         }
         let keys = Set(fans.filter({ !$0.isComputed }).map { $0.key })
@@ -172,8 +233,13 @@ internal class Popup: PopupWrapper {
             self.addArrangedSubview(separatorView(localizedString(typ.rawValue), width: self.frame.width))
             groups.forEach { (group: SensorGroup) in
                 filtered.filter{ $0.group == group }.forEach { (s: Sensor_p) in
-                    let history = self.chartHistory[s.key] ?? LineChartData(capacity: 120)
-                    self.chartHistory[s.key] = history
+                    self.historyLock.lock()
+                    let history = self.chartHistory[s.key] ?? {
+                        let data = LineChartData(capacity: 120)
+                        self.chartHistory[s.key] = data
+                        return data
+                    }()
+                    self.historyLock.unlock()
                     let sensor = SensorView(s, width: self.frame.width, history: history) { [weak self] in
                         self?.resizeToFitContent()
                     }
@@ -186,23 +252,53 @@ internal class Popup: PopupWrapper {
         self.resizeToFitContent()
     }
     
-    internal func usageCallback(_ values: [Sensor_p]) {
+    internal func usageCallback(_ values: [Sensor_p], polledKeys: Set<String>? = nil) {
         let date = Date()
-        DispatchQueue.main.async(execute: {
-            values.filter({ $0 is Sensor }).forEach { (s: Sensor_p) in
-                let sample = DoubleValue(s.localValue/100, at: date)
-                let history = self.chartHistory[s.key] ?? LineChartData(capacity: 120)
-                self.chartHistory[s.key] = history
+        
+        self.stateLock.lock()
+        let contentLoaded = self._isContentLoaded
+        let unknownEnabled = self._unknownSensorsEnabled
+        let disabledKeys = self._popupDisabledKeys
+        if !contentLoaded {
+            self._pendingSensors = values
+            if let polledKeys {
+                self._lastIdlePolledKeys = polledKeys
+            }
+        }
+        self.stateLock.unlock()
+        
+        let tempUnit = UnitTemperature.current
+        if polledKeys == nil || !polledKeys!.isEmpty {
+            self.historyLock.lock()
+            for s in values {
+                guard let sensor = s as? Sensor else { continue }
+                if !unknownEnabled && sensor.group == .unknown { continue }
+                if disabledKeys.contains(sensor.key) { continue }
+                if let polledKeys, !polledKeys.contains(sensor.key) { continue }
+                
+                let sample = DoubleValue(sensor.localValue(in: tempUnit) / 100, at: date)
+                let history = self.chartHistory[sensor.key] ?? {
+                    let data = LineChartData(capacity: 120)
+                    self.chartHistory[sensor.key] = data
+                    return data
+                }()
                 history.append(sample)
-                if let sensor = self.list[s.key] as? SensorView {
-                    sensor.historyUpdated(s)
+            }
+            self.historyLock.unlock()
+        }
+        
+        guard contentLoaded else { return }
+        
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.contentLoaded else { return }
+            self.sensors = values
+            self.sensorsCache.apply(values, visible: self.window?.isVisible ?? false, render: self.renderSensors)
+            for s in values {
+                if let view = self.list[s.key] as? SensorView {
+                    view.historyUpdated(s, unit: s.type == .temperature ? tempUnit.symbol : s.unit)
                 }
             }
-            
-            self.sensorsCache.value = values
-            guard self.contentLoaded else { return }
-            self.sensorsCache.apply(values, visible: self.window?.isVisible ?? false, render: self.renderSensors)
-        })
+        }
     }
     
     private func renderSensors(_ values: [Sensor_p]) {
@@ -225,21 +321,56 @@ internal class Popup: PopupWrapper {
     }
     
     public override func appear() {
+        self.drainPendingSensors()
+        self.setVisibilityState(true)
         self.replay(self.sensorsCache, render: self.renderSensors)
+    }
+    
+    public override func disappear() {
+        self.setVisibilityState(false)
     }
     
     // MARK: - Settings
     
+    private func ensureSettingsView() -> NSStackView {
+        if let view = self.settingsView {
+            return view
+        }
+        let view = NSStackView()
+        view.orientation = .vertical
+        view.spacing = Constants.Settings.margin
+        
+        view.addArrangedSubview(PreferencesSection([
+            PreferencesRow(localizedString("Keyboard shortcut"), component: KeyboardShartcutView(
+                callback: self.setKeyboardShortcut,
+                value: self.keyboardShortcut
+            ))
+        ]))
+        
+        view.addArrangedSubview(PreferencesSection([
+            PreferencesRow(localizedString("Fan value"), component: self.selectView(
+                action: #selector(self.toggleFanValue),
+                items: FanValues,
+                selected: self.fanValueState.rawValue
+            ))
+        ]))
+        
+        self.settingsView = view
+        return view
+    }
+    
     public override func settings() -> NSView? {
+        let view = self.ensureSettingsView()
         if !self.settingsLoaded {
             self.loadSettings()
             self.settingsLoaded = true
         }
-        return self.settingsView
+        return view
     }
     
     private func loadSettings() {
-        self.settingsView.subviews.filter({ $0.identifier == NSUserInterfaceItemIdentifier("sensor") }).forEach { v in
+        let settingsView = self.ensureSettingsView()
+        settingsView.subviews.filter({ $0.identifier == NSUserInterfaceItemIdentifier("sensor") }).forEach { v in
             v.removeFromSuperview()
         }
         
@@ -272,7 +403,7 @@ internal class Popup: PopupWrapper {
                     section.add(PreferencesRow(localizedString(s.name), component: btn))
                 }
             }
-            self.settingsView.addArrangedSubview(section)
+            settingsView.addArrangedSubview(section)
         }
     }
     
@@ -287,7 +418,20 @@ internal class Popup: PopupWrapper {
     
     @objc private func toggleSensor(_ sender: NSControl) {
         guard let id = sender.identifier else { return }
-        Store.shared.set(key: "sensor_\(id.rawValue)_popup", value: controlState(sender))
+        let enabled = controlState(sender)
+        Store.shared.set(key: "sensor_\(id.rawValue)_popup", value: enabled)
+        self.stateLock.lock()
+        if enabled {
+            self._popupDisabledKeys.remove(id.rawValue)
+        } else {
+            self._popupDisabledKeys.insert(id.rawValue)
+        }
+        self.stateLock.unlock()
+        if !enabled {
+            self.historyLock.lock()
+            self.chartHistory.removeValue(forKey: id.rawValue)
+            self.historyLock.unlock()
+        }
         self.setup(reload: true)
     }
     
@@ -348,9 +492,10 @@ internal class SensorView: NSStackView {
         self.valueView.update(value)
     }
     
-    public func historyUpdated(_ sensor: Sensor_p) {
-        self.chartSuffix = sensor.unit
-        self.chartView?.update(sensor.unit)
+    public func historyUpdated(_ sensor: Sensor_p, unit: String? = nil) {
+        let suffix = unit ?? sensor.unit
+        self.chartSuffix = suffix
+        self.chartView?.update(suffix)
     }
     
     private func open() {
@@ -966,7 +1111,7 @@ internal class FanView: NSStackView {
     }
     
     public func update(_ value: Fan) {
-        DispatchQueue.main.async(execute: {
+        let apply = {
             if (self.window?.isVisible ?? false) || !self.ready {
                 self.fan.value = value.value
                 
@@ -983,7 +1128,12 @@ internal class FanView: NSStackView {
                 
                 self.ready = true
             }
-        })
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
     
     @objc private func installHelper() {

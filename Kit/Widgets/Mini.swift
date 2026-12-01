@@ -12,6 +12,41 @@
 import Cocoa
 
 public class Mini: WidgetWrapper {
+    private static let labelFont = NSFont.systemFont(ofSize: 7, weight: .light)
+    private static let valueFontSmall = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private static let valueFontLarge = NSFont.systemFont(ofSize: 14, weight: .regular)
+    
+    private static func makeParagraphStyle(_ alignment: NSTextAlignment) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        return style
+    }
+    private static let leftStyle = makeParagraphStyle(.left)
+    private static let centerStyle = makeParagraphStyle(.center)
+    private static let rightStyle = makeParagraphStyle(.right)
+    
+    private static func paragraphStyle(for alignment: String) -> NSParagraphStyle {
+        switch alignment {
+        case "center": return self.centerStyle
+        case "right": return self.rightStyle
+        default: return self.leftStyle
+        }
+    }
+    
+    private static func renderedPercent(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        return Int(value.rounded(toPlaces: 2) * 100)
+    }
+    
+    private static func utilizationBucket(_ value: Double, zones: colorZones) -> Int {
+        if value >= 0 && value <= zones.orange {
+            return 0
+        } else if value >= zones.orange && value <= zones.red {
+            return 1
+        }
+        return 2
+    }
+    
     private var labelState: Bool = true
     private var colorState: SColor = .monochrome
     private var alignmentState: String = "left"
@@ -22,19 +57,13 @@ public class Mini: WidgetWrapper {
     private var _pressureLevel: RAMPressure = .normal
     private var _colorZones: colorZones = (0.6, 0.8)
     private var _suffix: String = "%"
+    private var hasDrawn: Bool = false
     
     private var defaultLabel: String
     private var _label: String
     
     private var width: CGFloat {
         (self.labelState ? 31 : 36) + (2*Constants.Widget.margin.x)
-    }
-    
-    private var alignment: NSTextAlignment {
-        if let alignmentPair = Alignments.first(where: { $0.key == self.alignmentState }) {
-            return alignmentPair.additional as? NSTextAlignment ?? .left
-        }
-        return .left
     }
     
     public init(title: String, config: NSDictionary?, preview: Bool = false) {
@@ -97,51 +126,51 @@ public class Mini: WidgetWrapper {
         var colorZones: colorZones = (0.6, 0.8)
         var label: String = ""
         var suffix: String = ""
+        var colorState: SColor = .monochrome
         self.queue.sync {
             value = self._value
             pressureLevel = self._pressureLevel
             colorZones = self._colorZones
             label = self._label
             suffix = self._suffix
+            colorState = self.colorState
+            self.hasDrawn = true
         }
         
         let valueSize: CGFloat = self.labelState ? 12 : 14
         var origin: CGPoint = CGPoint(x: Constants.Widget.margin.x, y: (Constants.Widget.height-valueSize)/2)
-        let style = NSMutableParagraphStyle()
-        style.alignment = self.labelState ? self.alignment : .center
+        let alignedStyle = Self.paragraphStyle(for: self.alignmentState)
+        let valueStyle = self.labelState ? alignedStyle : Self.centerStyle
         
         if self.labelState {
-            let style = NSMutableParagraphStyle()
-            style.alignment = self.alignment
-            
-            let stringAttributes = [
-                NSAttributedString.Key.font: NSFont.systemFont(ofSize: 7, weight: .light),
-                NSAttributedString.Key.foregroundColor: self.isDarkMode ? NSColor.white : NSColor.textColor,
-                NSAttributedString.Key.paragraphStyle: style
+            let stringAttributes: [NSAttributedString.Key: Any] = [
+                .font: Self.labelFont,
+                .foregroundColor: self.isDarkMode ? NSColor.white : NSColor.textColor,
+                .paragraphStyle: alignedStyle
             ]
             let rect = CGRect(x: origin.x, y: 12, width: self.width - (Constants.Widget.margin.x*2), height: 7)
-            let str = NSAttributedString.init(string: label, attributes: stringAttributes)
+            let str = NSAttributedString(string: label, attributes: stringAttributes)
             str.draw(with: rect)
             
             origin.y = 1
         }
         
         var color: NSColor = .controlAccentColor
-        switch self.colorState {
+        switch colorState {
         case .systemAccent: color = .controlAccentColor
         case .utilization: color = value.usageColor(zones: colorZones, reversed: self.title == "BAT")
         case .pressure: color = pressureLevel.pressureColor()
         case .monochrome: color = (self.isDarkMode ? NSColor.white : NSColor.black)
-        default: color = self.colorState.additional as? NSColor ?? .controlAccentColor
+        default: color = colorState.additional as? NSColor ?? .controlAccentColor
         }
         
-        let stringAttributes = [
-            NSAttributedString.Key.font: NSFont.systemFont(ofSize: valueSize, weight: .regular),
-            NSAttributedString.Key.foregroundColor: color,
-            NSAttributedString.Key.paragraphStyle: style
+        let stringAttributes: [NSAttributedString.Key: Any] = [
+            .font: self.labelState ? Self.valueFontSmall : Self.valueFontLarge,
+            .foregroundColor: color,
+            .paragraphStyle: valueStyle
         ]
         let rect = CGRect(x: origin.x, y: origin.y, width: self.width - (Constants.Widget.margin.x*2), height: valueSize+1)
-        let str = NSAttributedString.init(string: "\(Int(value.rounded(toPlaces: 2) * 100))\(suffix)", attributes: stringAttributes)
+        let str = NSAttributedString(string: "\(Self.renderedPercent(value))\(suffix)", attributes: stringAttributes)
         str.draw(with: rect)
         
         self.setWidth(self.width)
@@ -149,9 +178,12 @@ public class Mini: WidgetWrapper {
     
     public func setValue(_ newValue: Double) {
         let updated = self.queue.sync { () -> Bool in
-            guard self._value != newValue else { return false }
+            let oldPercent = Self.renderedPercent(self._value)
+            let newPercent = Self.renderedPercent(newValue)
+            let colorChanged = self.colorState == .utilization &&
+                Self.utilizationBucket(self._value, zones: self._colorZones) != Self.utilizationBucket(newValue, zones: self._colorZones)
             self._value = newValue
-            return true
+            return !self.hasDrawn || oldPercent != newPercent || colorChanged
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -163,7 +195,7 @@ public class Mini: WidgetWrapper {
         let updated = self.queue.sync { () -> Bool in
             guard self._pressureLevel != newPressureLevel else { return false }
             self._pressureLevel = newPressureLevel
-            return true
+            return self.colorState == .pressure || !self.hasDrawn
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -190,8 +222,10 @@ public class Mini: WidgetWrapper {
     public func setColorZones(_ newColorZones: colorZones) {
         let updated = self.queue.sync { () -> Bool in
             guard self._colorZones != newColorZones else { return false }
+            let oldBucket = Self.utilizationBucket(self._value, zones: self._colorZones)
+            let newBucket = Self.utilizationBucket(self._value, zones: newColorZones)
             self._colorZones = newColorZones
-            return true
+            return (self.colorState == .utilization && oldBucket != newBucket) || !self.hasDrawn
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -238,8 +272,11 @@ public class Mini: WidgetWrapper {
     
     @objc private func toggleColor(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        self.colorState = SColor.fromString(key, defaultValue: self.colorState)
-        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: self.colorState.key)
+        let color = SColor.fromString(key, defaultValue: self.colorState)
+        self.queue.sync {
+            self.colorState = color
+        }
+        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: color.key)
         self.display()
     }
     

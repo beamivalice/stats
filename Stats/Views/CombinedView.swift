@@ -14,10 +14,10 @@ import Kit
 
 internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     private var menuBarItem: NSStatusItem? = nil
-    private var view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: 0, height: Constants.Widget.height))
+    private lazy var view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: 0, height: Constants.Widget.height))
     private var popup: PopupWindow? = nil
     private var clickMonitor: Any? = nil
-    private let summary: CombinedSummaryWidget = CombinedSummaryWidget()
+    private lazy var summary: CombinedSummaryWidget = CombinedSummaryWidget()
     
     private var status: Bool {
         Store.shared.bool(key: "CombinedModules", defaultValue: false) && !Store.shared.bool(key: "pause", defaultValue: false)
@@ -57,26 +57,33 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
                     })
                 }
             }
-            m.summaryCallback = { [weak self] module, value in
-                guard let self else { return }
-                self.summary.setValue(for: module, with: value)
-                guard self.status, CombinedModulesWidget.current.isSummaryWidget else { return }
-                self.updateSummary()
-            }
         }
         
         if self.status {
             self.enable()
-        }
-        
-        self.clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
-            guard let self else { return event }
-            return self.handleAlternateClick(event)
+        } else {
+            self.updateSummaryCallbacks()
         }
         
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForStateChange), name: .toggleOneView, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForStateChange), name: .pause, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.listenForModuleRearrrange), name: .moduleRearrange, object: nil)
+    }
+    
+    private func updateSummaryCallbacks() {
+        let wantSummary = self.status && CombinedModulesWidget.current.isSummaryWidget
+        modules.forEach { (m: Module) in
+            if wantSummary {
+                m.summaryCallback = { [weak self] module, value in
+                    guard let self else { return }
+                    self.summary.setValue(for: module, with: value)
+                    guard self.status, CombinedModulesWidget.current.isSummaryWidget else { return }
+                    self.updateSummary()
+                }
+            } else {
+                m.summaryCallback = nil
+            }
+        }
     }
     
     deinit {
@@ -89,6 +96,13 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     }
     
     public func enable() {
+        self.updateSummaryCallbacks()
+        if self.clickMonitor == nil {
+            self.clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+                guard let self else { return event }
+                return self.handleAlternateClick(event)
+            }
+        }
         guard self.menuBarItem == nil else { return }
         
         self.menuBarItem = NSStatusBar.system.statusItem(withLength: 0)
@@ -109,7 +123,14 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     }
     
     public func disable() {
+        self.updateSummaryCallbacks()
+        if let monitor = self.clickMonitor {
+            NSEvent.removeMonitor(monitor)
+            self.clickMonitor = nil
+        }
         self.popup?.setIsVisible(false)
+        self.popup?.close()
+        self.popup = nil
         if let item = self.menuBarItem {
             NSStatusBar.system.removeStatusItem(item)
         }
@@ -276,6 +297,7 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     }
     
     @objc private func listenForModuleRearrrange() {
+        self.updateSummaryCallbacks()
         self.recalculate()
     }
 }
@@ -460,7 +482,7 @@ private class Popup: NSStackView, Popup_p {
     }
     
     deinit {
-        NotificationCenter.default.removeObserver(self, name: .toggleOneView, object: nil)
+        NotificationCenter.default.removeObserver(self, name: .toggleModule, object: nil)
     }
     
     fileprivate func settings() -> NSView? { return nil }
@@ -474,7 +496,7 @@ private class Popup: NSStackView, Popup_p {
     @objc private func reinit() {
         self.subviews.forEach({ $0.removeFromSuperview() })
         
-        let availableModules = modules.filter({ $0.enabled && $0.portal != nil })
+        let availableModules = modules.filter({ $0.enabled && $0.hasPortal })
         var modulesHeight: CGFloat = 0
         availableModules.forEach { (m: Module) in
             if let p = m.portal {

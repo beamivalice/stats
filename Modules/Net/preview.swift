@@ -13,6 +13,8 @@ import Cocoa
 import Kit
 
 internal class Preview: PreviewWrapper {
+    private let stateLock = NSLock()
+    private var isLoaded: Bool = false
     private var latestProcesses: [Network_Process]?
     private var latestUsage: Network_Usage?
     private var latestConnectivity: Network_Connectivity?
@@ -112,12 +114,22 @@ internal class Preview: PreviewWrapper {
         
         self.addArrangedSubview(self.topProcesses())
         
-        if let value = self.latestUsage { self.renderUsage(value) }
-        self.renderConnectivity(self.latestConnectivity)
-        if let list = self.latestProcesses { self.renderProcesses(list) }
+        self.stateLock.lock()
+        self.isLoaded = true
+        let usage = self.latestUsage
+        let conn = self.latestConnectivity
+        let procs = self.latestProcesses
+        self.stateLock.unlock()
+        
+        if let value = usage { self.renderUsage(value) }
+        self.renderConnectivity(conn)
+        if let list = procs { self.renderProcesses(list) }
     }
     
     public override func unloadContent() {
+        self.stateLock.lock()
+        self.isLoaded = false
+        self.stateLock.unlock()
         self.processes?.setLock(false)
         self.arrangedSubviews.forEach { self.removeArrangedSubview($0) }
         self.subviews.forEach { $0.removeFromSuperview() }
@@ -317,8 +329,13 @@ internal class Preview: PreviewWrapper {
     public func processCallback(_ list: [Network_Process]?) {
         guard let list else { return }
         
+        self.stateLock.lock()
+        self.latestProcesses = list
+        let loaded = self.isLoaded
+        self.stateLock.unlock()
+        guard loaded else { return }
+        
         DispatchQueue.main.async(execute: {
-            self.latestProcesses = list
             guard self.contentLoaded else { return }
             self.renderProcesses(list)
         })
@@ -342,11 +359,17 @@ internal class Preview: PreviewWrapper {
     
     public func usageCallback(_ value: Network_Usage) {
         let date = Date()
+        self.chartHistory.append(upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download), at: date)
+        
+        self.stateLock.lock()
+        self.latestUsage = value
+        let loaded = self.isLoaded
+        self.stateLock.unlock()
+        guard loaded else { return }
+        
         DispatchQueue.main.async(execute: {
-            self.latestUsage = value
-            self.chartHistory.append(upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download), at: date)
-            self.chart?.historyUpdated()
             guard self.contentLoaded else { return }
+            self.chart?.historyUpdated()
             self.renderUsage(value)
         })
     }
@@ -494,13 +517,21 @@ internal class Preview: PreviewWrapper {
     
     public func connectivityCallback(_ value: Network_Connectivity?) {
         let date = Date()
+        if let value {
+            self.connectivityHistory.append(value.status, at: date)
+        }
+        
+        self.stateLock.lock()
+        self.latestConnectivity = value
+        let loaded = self.isLoaded
+        self.stateLock.unlock()
+        guard loaded else { return }
+        
         DispatchQueue.main.async(execute: {
-            self.latestConnectivity = value
-            if let value {
-                self.connectivityHistory.append(value.status, at: date)
+            guard self.contentLoaded else { return }
+            if value != nil {
                 self.grid?.historyUpdated()
             }
-            guard self.contentLoaded else { return }
             self.renderConnectivity(value)
         })
     }

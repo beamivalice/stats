@@ -93,18 +93,24 @@ open class Window: NSStackView {
     private var moduleSettings: Settings_v?
     private var popupSettings: Popup_p?
     private var notificationsSettings: NotificationsWrapper?
+    private var popupProvider: (() -> Popup_p?)?
+    private var notificationsProvider: (() -> NotificationsWrapper?)?
     
     private var moduleSettingsContainer: NSStackView?
     private var widgetSettingsContainer: NSStackView?
     private var popupSettingsContainer: NSStackView?
     private var notificationsSettingsContainer: NSStackView?
     
+    private var widgetsTabLoaded: Bool = false
+    private var popupTabLoaded: Bool = false
+    private var notificationsTabLoaded: Bool = false
+    
     private var enableControl: NSControl?
     private var oneViewBtn: NSSwitch?
     
-    private let noWidgetsView: EmptyView = EmptyView(msg: localizedString("No available widgets to configure"))
-    private let noPopupSettingsView: EmptyView = EmptyView(msg: localizedString("No options to configure for the popup in this module"))
-    private let noNotificationsView: EmptyView = EmptyView(msg: localizedString("No notifications available in this module"))
+    private lazy var noWidgetsView: EmptyView = EmptyView(msg: localizedString("No available widgets to configure"))
+    private lazy var noPopupSettingsView: EmptyView = EmptyView(msg: localizedString("No options to configure for the popup in this module"))
+    private lazy var noNotificationsView: EmptyView = EmptyView(msg: localizedString("No notifications available in this module"))
     
     private var globalOneView: Bool {
         Store.shared.bool(key: "OneView", defaultValue: false)
@@ -128,15 +134,15 @@ open class Window: NSStackView {
         widgets: [SWidget],
         modulePreview: PreviewWrapper?,
         moduleSettings: Settings_v?,
-        popupSettings: Popup_p?,
-        notificationsSettings: NotificationsWrapper?
+        popupProvider: @escaping () -> Popup_p?,
+        notificationsProvider: @escaping () -> NotificationsWrapper?
     ) {
         self.config = config
         self.widgets = widgets
         self.modulePreview = modulePreview
         self.moduleSettings = moduleSettings
-        self.popupSettings = popupSettings
-        self.notificationsSettings = notificationsSettings
+        self.popupProvider = popupProvider
+        self.notificationsProvider = notificationsProvider
         
         self.isPreviewAvailable = config.previewConfig["available"] as? Bool ?? false
         
@@ -318,7 +324,7 @@ open class Window: NSStackView {
         tabView.drawsBackground = false
         self.tabView = tabView
         
-        let moduleTab: NSTabViewItem = NSTabViewItem()
+        let moduleTab: NSTabViewItem = NSTabViewItem(identifier: "module")
         moduleTab.label = localizedString("Module")
         moduleTab.view = {
             let container = NSStackView()
@@ -333,38 +339,35 @@ open class Window: NSStackView {
         }()
         tabView.addTabViewItem(moduleTab)
         
-        let widgetTab: NSTabViewItem = NSTabViewItem()
+        let widgetTab: NSTabViewItem = NSTabViewItem(identifier: "widgets")
         widgetTab.label = localizedString("Widgets")
         widgetTab.view = {
             let view = ScrollableStackView(frame: tabView.frame)
             view.stackView.spacing = 0
             self.widgetSettingsContainer = view.stackView
-            self.loadWidgetSettings()
             return view
         }()
         tabView.addTabViewItem(widgetTab)
         
         if self.isPopupSettingsAvailable {
-            let popupTab: NSTabViewItem = NSTabViewItem()
+            let popupTab: NSTabViewItem = NSTabViewItem(identifier: "popup")
             popupTab.label = localizedString("Popup")
             popupTab.view = {
                 let view = ScrollableStackView(frame: tabView.frame)
                 view.stackView.spacing = 0
                 self.popupSettingsContainer = view.stackView
-                self.loadPopupSettings()
                 return view
             }()
             tabView.addTabViewItem(popupTab)
         }
         
         if self.isNotificationsSettingsAvailable {
-            let notificationsTab: NSTabViewItem = NSTabViewItem()
+            let notificationsTab: NSTabViewItem = NSTabViewItem(identifier: "notifications")
             notificationsTab.label = localizedString("Notifications")
             notificationsTab.view = {
                 let view = ScrollableStackView(frame: tabView.frame)
                 view.stackView.spacing = 0
                 self.notificationsSettingsContainer = view.stackView
-                self.loadNotificationsSettings()
                 return view
             }()
             tabView.addTabViewItem(notificationsTab)
@@ -379,9 +382,17 @@ open class Window: NSStackView {
         return view
     }
     
+    internal func detachViews() {
+        self.modulePreview?.removeFromSuperview()
+        self.moduleSettings?.removeFromSuperview()
+        self.notificationsSettings?.removeFromSuperview()
+    }
+    
     private func loadWidget() {
         self.loadModuleSettings()
-        self.loadWidgetSettings()
+        if self.widgetsTabLoaded {
+            self.loadWidgetSettings()
+        }
     }
     
     private func loadModuleSettings() {
@@ -425,6 +436,9 @@ open class Window: NSStackView {
     
     private func loadPopupSettings() {
         self.popupSettingsContainer?.subviews.forEach{ $0.removeFromSuperview() }
+        if self.popupSettings == nil {
+            self.popupSettings = self.popupProvider?()
+        }
         
         if let settingsView = self.popupSettings, let view = settingsView.settings() {
             self.popupSettingsContainer?.addArrangedSubview(view)
@@ -435,8 +449,12 @@ open class Window: NSStackView {
     
     private func loadNotificationsSettings() {
         self.notificationsSettingsContainer?.subviews.forEach{ $0.removeFromSuperview() }
+        if self.notificationsSettings == nil {
+            self.notificationsSettings = self.notificationsProvider?()
+        }
         
         if let notificationsView = self.notificationsSettings {
+            notificationsView.ensureUI()
             self.notificationsSettingsContainer?.addArrangedSubview(notificationsView)
         } else {
             self.notificationsSettingsContainer?.addArrangedSubview(self.noNotificationsView)
@@ -444,7 +462,27 @@ open class Window: NSStackView {
     }
     
     @objc func switchTabs(sender: NSSegmentedControl) {
-        self.tabView?.selectTabViewItem(at: sender.selectedSegment)
+        guard let tabView = self.tabView else { return }
+        tabView.selectTabViewItem(at: sender.selectedSegment)
+        guard let id = tabView.selectedTabViewItem?.identifier as? String else { return }
+        switch id {
+        case "widgets":
+            if !self.widgetsTabLoaded {
+                self.widgetsTabLoaded = true
+                self.loadWidgetSettings()
+            }
+        case "popup":
+            if !self.popupTabLoaded {
+                self.popupTabLoaded = true
+                self.loadPopupSettings()
+            }
+        case "notifications":
+            if !self.notificationsTabLoaded {
+                self.notificationsTabLoaded = true
+                self.loadNotificationsSettings()
+            }
+        default: break
+        }
     }
     
     @objc private func enableModule() {

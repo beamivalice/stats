@@ -230,16 +230,21 @@ internal class Popup: PopupWrapper {
     
     public func loadCallback(_ value: GPU_Info) {
         let date = Date()
+        if let utilization = value.utilization {
+            self.chartHistory.append(DoubleValue(utilization, at: date))
+        }
+        if let memory = value.memory {
+            self.memoryHistory.append(DoubleValue(memory, at: date))
+        }
         self.apply(value, to: self.loadCache, render: self.renderLoad)
-        DispatchQueue.main.async {
-            if let utilization = value.utilization {
-                let sample = DoubleValue(utilization, at: date)
-                self.chartHistory.append(sample)
-                self.chart?.historyUpdated()
-            }
-            if let memory = value.memory {
-                self.memoryHistory.append(DoubleValue(memory, at: date))
-                self.memoryChart?.historyUpdated()
+        if self.contentLoaded {
+            DispatchQueue.main.async {
+                if value.utilization != nil {
+                    self.chart?.historyUpdated()
+                }
+                if value.memory != nil {
+                    self.memoryChart?.historyUpdated()
+                }
             }
         }
     }

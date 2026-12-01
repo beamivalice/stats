@@ -58,6 +58,7 @@ internal class InfoReader: Reader<GPUs> {
     private var framesSubscription: IOReportSubscriptionRef? = nil
     private var previousFramesCount: Int64 = 0
     private var previousFramesTime: CFAbsoluteTime = 0
+    private var detailsChannelsInitialized: Bool = false
     
     public override func setup() {
         if let list = SystemKit.shared.device.info.gpu {
@@ -71,8 +72,6 @@ internal class InfoReader: Reader<GPUs> {
         
         #if arch(arm64)
         self.aneMaxPower = maxANEPower(for: SystemKit.shared.device.platform)
-        self.setupANE()
-        self.setupFrames()
         #endif
         
         devices.forEach { (dict: NSDictionary) in
@@ -263,6 +262,11 @@ internal class InfoReader: Reader<GPUs> {
         // Neural Engine power and frame rate cost two IOReport samples per tick; they are only read while
         // something shows them (see `detailsNeeded`), otherwise the last values are dropped.
         if self.detailsNeeded() {
+            if !self.detailsChannelsInitialized {
+                self.detailsChannelsInitialized = true
+                self.setupANE()
+                self.setupFrames()
+            }
             let anePower = self.readANEPower()
             let aneUtil = anePower.map { min(1.0, max(0.0, $0 / self.aneMaxPower)) }
             let fpsValue = self.readFrames()

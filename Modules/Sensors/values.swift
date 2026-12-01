@@ -213,7 +213,7 @@ public struct Sensor: Sensor_p, Codable {
     public var formattedValue: String {
         switch self.type {
         case .temperature:
-            return temperature(self.value)
+            return Self.formatTemperature(self.value, unit: UnitTemperature.current, fractionDigits: 0)
         case .voltage:
             let val = self.value >= 100 ? "\(Int(self.value))" : String(format: "%.3f", self.value)
             return "\(val)\(self.unit)"
@@ -230,7 +230,7 @@ public struct Sensor: Sensor_p, Codable {
     public var formattedPopupValue: String {
         switch self.type {
         case .temperature:
-            return temperature(self.value, fractionDigits: 1)
+            return Self.formatTemperature(self.value, unit: UnitTemperature.current, fractionDigits: 1)
         case .voltage:
             let val = self.value >= 100 ? "\(Int(self.value))" : String(format: "%.3f", self.value)
             return "\(val)\(self.unit)"
@@ -245,9 +245,12 @@ public struct Sensor: Sensor_p, Codable {
         }
     }
     public var formattedMiniValue: String {
+        return self.formattedMiniValue(in: UnitTemperature.current)
+    }
+    internal func formattedMiniValue(in temperatureUnit: UnitTemperature) -> String {
         switch self.type {
         case .temperature:
-            return temperature(self.value).replacingOccurrences(of: "C", with: "").replacingOccurrences(of: "F", with: "")
+            return Self.formatTemperature(self.value, unit: temperatureUnit, fractionDigits: 0, mini: true)
         case .voltage, .power, .energy, .current:
             let val = self.value >= 9.95 ? "\(Int(round(self.value)))" : String(format: "%.1f", self.value)
             return "\(val)\(self.unit)"
@@ -256,10 +259,51 @@ public struct Sensor: Sensor_p, Codable {
         }
     }
     public var localValue: Double {
+        return self.localValue(in: UnitTemperature.current)
+    }
+    internal func localValue(in temperatureUnit: UnitTemperature) -> Double {
         if self.type == .temperature {
-            return Double(self.formattedMiniValue.digits) ?? self.value
+            return Self.convertTemperature(self.value, to: temperatureUnit)
         }
         return self.value
+    }
+    
+    internal static func convertTemperature(_ celsius: Double, to unit: UnitTemperature) -> Double {
+        if unit == .fahrenheit {
+            return celsius * 1.8 + 32
+        } else if unit == .kelvin {
+            return celsius + 273.15
+        }
+        return celsius
+    }
+    
+    internal static func formatTemperature(_ celsius: Double, unit: UnitTemperature = UnitTemperature.current, fractionDigits: Int = 0, mini: Bool = false) -> String {
+        let converted = Self.convertTemperature(celsius, to: unit)
+        guard converted.isFinite, abs(converted) < 1_000_000 else {
+            let formatted = temperature(celsius, fractionDigits: fractionDigits)
+            return mini ? formatted.replacingOccurrences(of: "C", with: "").replacingOccurrences(of: "F", with: "") : formatted
+        }
+        let suffix: String
+        if unit == .kelvin {
+            suffix = " K"
+        } else if mini {
+            suffix = "°"
+        } else if unit == .fahrenheit {
+            suffix = "°F"
+        } else {
+            suffix = "°C"
+        }
+        if fractionDigits == 0 {
+            let rounded = Int(converted.rounded(.toNearestOrEven))
+            return "\(rounded)\(suffix)"
+        }
+        if fractionDigits == 1 {
+            let scaled = Int((converted * 10).rounded(.toNearestOrEven))
+            let sign = scaled < 0 ? "-" : ""
+            let absScaled = abs(scaled)
+            return "\(sign)\(absScaled / 10).\(absScaled % 10)\(suffix)"
+        }
+        return "\(String(format: "%.\(fractionDigits)f", converted))\(suffix)"
     }
     
     public var state: Bool {

@@ -13,6 +13,11 @@ import Cocoa
 import Kit
 
 public class Portal: PortalWrapper {
+    private let stateLock = NSLock()
+    private var inWindow: Bool = false
+    private var bodyBuilt: Bool = false
+    private var latestUsage: Network_Usage? = nil
+    private let chartHistory = NetworkChartData(capacity: 120)
     private var chart: NetworkChartView? = nil
     private var initialized: Bool = false
     
@@ -69,22 +74,26 @@ public class Portal: PortalWrapper {
     public override func load() {
         self.body.orientation = .vertical
         self.body.distribution = .fill
-        
-        var top: NSStackView {
-            let view = NSStackView()
-            
-            view.orientation = .horizontal
-            view.distribution = .fillEqually
-            view.spacing = Constants.Popup.spacing*2
-            
-            let chart: NSView = self.chartView()
-            let details: NSView = self.ioView()
-            
-            view.addArrangedSubview(details)
-            view.addArrangedSubview(chart)
-            
-            return view
+    }
+    
+    private func buildBodyIfNeeded() {
+        guard !self.bodyBuilt else { return }
+        self.bodyBuilt = true
+        self.body.arrangedSubviews.forEach {
+            self.body.removeArrangedSubview($0)
+            $0.removeFromSuperview()
         }
+        
+        let top = NSStackView()
+        top.orientation = .horizontal
+        top.distribution = .fillEqually
+        top.spacing = Constants.Popup.spacing*2
+        
+        let chart: NSView = self.chartView()
+        let details: NSView = self.ioView()
+        
+        top.addArrangedSubview(details)
+        top.addArrangedSubview(chart)
         
         let bottom = self.detailsView()
         
@@ -107,7 +116,8 @@ public class Portal: PortalWrapper {
             outColor: self.uploadColor,
             inColor: self.downloadColor,
             scale: self.chartScale,
-            fixedScale: Double(self.chartFixedScaleSize.toBytes(self.chartFixedScale))
+            fixedScale: Double(self.chartFixedScaleSize.toBytes(self.chartFixedScale)),
+            history: self.chartHistory
         )
         chart.setBase(self.base)
         chart.setSpeedUnit(self.speedUnit)
@@ -147,61 +157,87 @@ public class Portal: PortalWrapper {
         return view
     }
     
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let hasWindow = self.window != nil
+        if hasWindow {
+            self.buildBodyIfNeeded()
+        }
+        self.stateLock.lock()
+        self.inWindow = hasWindow
+        let usage = hasWindow ? self.latestUsage : nil
+        self.stateLock.unlock()
+        if let usage {
+            self.renderUsage(usage)
+        }
+    }
+    
     public func usageCallback(_ value: Network_Usage) {
+        self.chartHistory.append(upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download))
+        
+        self.stateLock.lock()
+        self.latestUsage = value
+        let attached = self.inWindow
+        self.stateLock.unlock()
+        guard attached else { return }
+        
         DispatchQueue.main.async(execute: {
-            self.chart?.addValue(upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download))
-            
-            guard (self.window?.isVisible ?? false) || !self.initialized else { return }
-            self.initialized = true
-            
-            self.uploadField?.stringValue = Units(bytes: value.bandwidth.upload).getReadableSpeed(base: self.base, unit: self.speedUnit)
-            self.downloadField?.stringValue = Units(bytes: value.bandwidth.download).getReadableSpeed(base: self.base, unit: self.speedUnit)
-            
-            if let chart = self.chart {
-                chart.setBase(self.base)
-                chart.setSpeedUnit(self.speedUnit)
-                chart.setScale(self.chartScale, Double(self.chartFixedScaleSize.toBytes(self.chartFixedScale)))
-                chart.setColors(in: self.downloadColor, out: self.uploadColor)
-            }
-            
-            if self.publicIPState, let view = self.publicIPView, view.isHidden {
-                self.publicIPView?.isHidden = false
-            } else if !self.publicIPState, let view = self.publicIPView, !view.isHidden {
-                self.publicIPView?.isHidden = true
-            }
-            
-            if let view = self.publicIPField, view.stringValue != value.raddr.v4 {
-                if let addr = value.raddr.v4 {
-                    var ip = addr
-                    if let cc = value.raddr.countryCode, !cc.isEmpty {
-                        if self.emojiCCState, let flag = countryFlag(cc) {
-                            ip += " \(flag)"
-                        } else {
-                            ip += " (\(cc))"
-                        }
-                        view.toolTip = cc
-                    }
-                    view.stringValue = ip
-                } else {
-                    view.stringValue = localizedString("Unknown")
-                }
-                
-                if let addr = value.raddr.v6 {
-                    view.toolTip = "v6: \(addr)"
-                } else {
-                    view.toolTip = "v6: \(localizedString("Unknown"))"
-                }
-            }
-            
-            var privateIP = localizedString("Unknown")
-            if let v4 = value.laddr.v4, !v4.isEmpty {
-                privateIP = v4
-            } else if let v6 = value.laddr.v6, !v6.isEmpty {
-                privateIP = v6
-            }
-            if self.localIPField?.stringValue != privateIP {
-                self.localIPField?.stringValue = privateIP
-            }
+            self.renderUsage(value)
         })
+    }
+    
+    private func renderUsage(_ value: Network_Usage) {
+        self.chart?.historyUpdated()
+        guard (self.window?.isVisible ?? false) || !self.initialized else { return }
+        self.initialized = true
+        
+        self.uploadField?.stringValue = Units(bytes: value.bandwidth.upload).getReadableSpeed(base: self.base, unit: self.speedUnit)
+        self.downloadField?.stringValue = Units(bytes: value.bandwidth.download).getReadableSpeed(base: self.base, unit: self.speedUnit)
+        
+        if let chart = self.chart {
+            chart.setBase(self.base)
+            chart.setSpeedUnit(self.speedUnit)
+            chart.setScale(self.chartScale, Double(self.chartFixedScaleSize.toBytes(self.chartFixedScale)))
+            chart.setColors(in: self.downloadColor, out: self.uploadColor)
+        }
+        
+        if self.publicIPState, let view = self.publicIPView, view.isHidden {
+            self.publicIPView?.isHidden = false
+        } else if !self.publicIPState, let view = self.publicIPView, !view.isHidden {
+            self.publicIPView?.isHidden = true
+        }
+        
+        if let view = self.publicIPField, view.stringValue != value.raddr.v4 {
+            if let addr = value.raddr.v4 {
+                var ip = addr
+                if let cc = value.raddr.countryCode, !cc.isEmpty {
+                    if self.emojiCCState, let flag = countryFlag(cc) {
+                        ip += " \(flag)"
+                    } else {
+                        ip += " (\(cc))"
+                    }
+                    view.toolTip = cc
+                }
+                view.stringValue = ip
+            } else {
+                view.stringValue = localizedString("Unknown")
+            }
+            
+            if let addr = value.raddr.v6 {
+                view.toolTip = "v6: \(addr)"
+            } else {
+                view.toolTip = "v6: \(localizedString("Unknown"))"
+            }
+        }
+        
+        var privateIP = localizedString("Unknown")
+        if let v4 = value.laddr.v4, !v4.isEmpty {
+            privateIP = v4
+        } else if let v6 = value.laddr.v6, !v6.isEmpty {
+            privateIP = v6
+        }
+        if self.localIPField?.stringValue != privateIP {
+            self.localIPField?.stringValue = privateIP
+        }
     }
 }

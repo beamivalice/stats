@@ -87,9 +87,9 @@ public struct Clock_t: Codable {
 }
 
 public class Clock: Module {
-    private let popupView: Popup = Popup(.clock)
-    private let portalView: Portal
-    private let settingsView: Settings = Settings(.clock)
+    private var popupView: Popup? = nil
+    private var portalView: Portal? = nil
+    private var settingsView: Settings? = nil
     
     private var reader: ClockReader?
     
@@ -114,27 +114,58 @@ public class Clock: Module {
     private static let listQueue = DispatchQueue(label: "eu.exelban.Stats.Clock.list")
     private static var cachedList: (raw: Data, list: [Clock_t])? = nil
     
+    public override var supportsPortal: Bool { true }
+    
     public init() {
-        self.portalView = Portal(.clock, height: 110)
-        
-        super.init(
-            moduleType: .clock,
-            popup: self.popupView,
-            settings: self.settingsView,
-            portal: self.portalView
-        )
-        guard self.available else { return }
-        
-        self.reader = ClockReader(.clock) { [weak self] value in
-            self?.callback(value)
+        super.init(moduleType: .clock)
+    }
+    
+    public override func makePopup() -> Popup_p? { self.ensurePopupView() }
+    public override func makeSettings() -> Settings_v? { self.ensureSettingsView() }
+    public override func makePortal() -> Portal_p? { self.ensurePortalView() }
+    
+    private func currentClocks() -> [Clock_t] {
+        let now = self.reader?.value ?? Date()
+        var clocks = Clock.list
+        for i in clocks.indices {
+            clocks[i].value = now
         }
-        
-        self.settingsView.callback = { [weak self] in
+        return clocks
+    }
+    
+    private func ensurePopupView() -> Popup {
+        if let view = self.popupView { return view }
+        let view = Popup(.clock)
+        view.callback(self.currentClocks())
+        self.popupView = view
+        return view
+    }
+    
+    private func ensureSettingsView() -> Settings {
+        if let view = self.settingsView { return view }
+        let view = Settings(.clock)
+        view.callback = { [weak self] in
             guard let self, self.enabled, let reader = self.reader else { return }
             reader.stop()
             reader.start()
         }
-        
+        self.settingsView = view
+        return view
+    }
+    
+    private func ensurePortalView() -> Portal {
+        if let view = self.portalView { return view }
+        let view = Portal(.clock, height: 110)
+        view.ensureLoaded()
+        view.callback(self.currentClocks())
+        self.portalView = view
+        return view
+    }
+    
+    public override func setupReaders() {
+        self.reader = ClockReader(.clock) { [weak self] value in
+            self?.callback(value)
+        }
         self.setReaders([self.reader])
     }
     
@@ -151,10 +182,12 @@ public class Clock: Module {
             }
         }
         
-        DispatchQueue.main.async(execute: {
-            self.popupView.callback(clocks)
-            self.portalView.callback(clocks)
-        })
+        if self.popupView != nil || self.portalView != nil {
+            DispatchQueue.main.async(execute: {
+                self.popupView?.callback(clocks)
+                self.portalView?.callback(clocks)
+            })
+        }
         
         self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
             switch w.item {

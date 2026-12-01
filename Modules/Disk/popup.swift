@@ -59,7 +59,8 @@ internal class Popup: PopupWrapper {
     private var processes: ProcessesView? = nil
     private var processesView: NSView? = nil
     
-    private let settingsSection = PreferencesSection(title: localizedString("Drives"))
+    private let dataLock = NSLock()
+    private lazy var settingsSection = PreferencesSection(title: localizedString("Drives"))
     private var lastList: [String] = []
     private var smartValues: [String: smart_t] = [:]
     
@@ -87,7 +88,11 @@ internal class Popup: PopupWrapper {
         self.addSection(self.initChart())
         self.addSection(self.initDisks())
         self.addSection(self.initProcesses())
-        if let capacity = self.capacity { self.capacityCallback(capacity, mainDiskID: self.mainDiskID) }
+        self.dataLock.lock()
+        let capacity = self.capacity
+        let mainDiskID = self.mainDiskID
+        self.dataLock.unlock()
+        if let capacity { self.renderCapacity(capacity, mainDiskID: mainDiskID) }
         
         self.resizeToFitContent()
     }
@@ -173,7 +178,10 @@ internal class Popup: PopupWrapper {
             num: self.chartHistory, outColor: self.writeColor, inColor: self.readColor, history: self.activityHistory
         )
         self.chart = chart
-        view.isHidden = self.mainDiskID == nil
+        self.dataLock.lock()
+        let hasMainDisk = self.mainDiskID != nil
+        self.dataLock.unlock()
+        view.isHidden = !hasMainDisk
         
         view.addSubview(separator)
         view.addSubview(chart)
@@ -217,17 +225,38 @@ internal class Popup: PopupWrapper {
     // MARK: - callbacks
     
     internal func capacityCallback(_ value: Disks, mainDiskID: String?) {
-        if self.mainDiskID != mainDiskID {
+        self.dataLock.lock()
+        let mainChanged = self.mainDiskID != mainDiskID
+        if mainChanged {
             self.mainDiskID = mainDiskID
-            self.activityHistory.clear()
-            self.chart?.historyUpdated()
         }
         self.capacity = value
         let keys = Set(value.array.map { $0.uuid })
-        
         self.driveHistories = self.driveHistories.filter { keys.contains($0.key) }
+        let settingsLoaded = self.settingsLoaded
+        self.dataLock.unlock()
         
-        if self.settingsLoaded { self.updateSettings(value) }
+        if mainChanged {
+            self.activityHistory.clear()
+        }
+        
+        guard self.contentLoaded || settingsLoaded else { return }
+        
+        let apply = {
+            if mainChanged {
+                self.chart?.historyUpdated()
+            }
+            if self.settingsLoaded { self.updateSettings(value) }
+            self.renderCapacity(value, mainDiskID: mainDiskID)
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+    
+    private func renderCapacity(_ value: Disks, mainDiskID: String?) {
         guard self.contentLoaded, let disks = self.disks else { return }
         
         self.chart?.superview?.isHidden = mainDiskID == nil
@@ -264,20 +293,24 @@ internal class Popup: PopupWrapper {
             if let view = self.diskViews.first(where: { $0.uuid == drive.uuid }) {
                 view.update(drive)
             } else {
+                self.dataLock.lock()
                 let history = self.driveHistories[drive.uuid] ?? NetworkChartData(capacity: 30)
                 self.driveHistories[drive.uuid] = history
+                let activity = self.activity
+                let smart = self.smartValues[drive.uuid]
+                self.dataLock.unlock()
                 let view = DiskView(
                     width: Constants.Popup.width,
                     drive: drive,
                     history: history,
                     resize: self.resizeToFitContent
                 )
-                if let activity = self.activity?.first(where: { $0.uuid == drive.uuid }) {
+                if let activity = activity?.first(where: { $0.uuid == drive.uuid }) {
                     view.updateStats(stats: activity.activity)
                 }
                 disks.addArrangedSubview(view)
                 structureChanged = true
-                if let smart = self.smartValues[drive.uuid] {
+                if let smart {
                     view.updateSMART(smart)
                 }
             }
@@ -305,46 +338,74 @@ internal class Popup: PopupWrapper {
     }
     
     private func updateDashboardActivity() {
-        let activity = self.activity?.first(where: { $0.uuid == self.mainDiskID })?.activity
+        self.dataLock.lock()
+        let mainDiskID = self.mainDiskID
+        let activityDisks = self.activity
+        self.dataLock.unlock()
+        let activity = activityDisks?.first(where: { $0.uuid == mainDiskID })?.activity
         self.readField?.stringValue = activity.map { Units(bytes: $0.read).getReadableSpeed(base: self.base, unit: self.speedUnit) } ?? "n/a"
         self.writeField?.stringValue = activity.map { Units(bytes: $0.write).getReadableSpeed(base: self.base, unit: self.speedUnit) } ?? "n/a"
     }
     
     internal func activityCallback(_ value: Disks) {
-        self.activity = value
         let date = Date()
+        var updates: [(NetworkChartData, Double, Double)] = []
+        var mainUpdate: (Double, Double)? = nil
+        
+        self.dataLock.lock()
+        self.activity = value
+        let mainID = self.mainDiskID
         value.forEach { drive in
             let history = self.driveHistories[drive.uuid] ?? NetworkChartData(capacity: 30)
             self.driveHistories[drive.uuid] = history
             let write = Double(drive.activity.write)
             let read = Double(drive.activity.read)
-            history.append(upload: write, download: read, at: date)
-            if drive.uuid == self.mainDiskID {
-                self.activityHistory.append(upload: write, download: read, at: date)
+            updates.append((history, write, read))
+            if drive.uuid == mainID {
+                mainUpdate = (write, read)
             }
         }
+        self.dataLock.unlock()
+        
+        for (history, write, read) in updates {
+            history.append(upload: write, download: read, at: date)
+        }
+        if let (write, read) = mainUpdate {
+            self.activityHistory.append(upload: write, download: read, at: date)
+        }
+        
         guard self.contentLoaded else { return }
-        self.chart?.historyUpdated()
-        self.updateDashboardActivity()
-        let views = self.diskViews
-        value.reversed().forEach { (drive: drive) in
-            if let view = views.first(where: { $0.uuid == drive.uuid }) {
-                view.updateStats(stats: drive.activity)
+        DispatchQueue.main.async {
+            guard self.contentLoaded else { return }
+            self.chart?.historyUpdated()
+            self.updateDashboardActivity()
+            let views = self.diskViews
+            value.reversed().forEach { (drive: drive) in
+                if let view = views.first(where: { $0.uuid == drive.uuid }) {
+                    view.updateStats(stats: drive.activity)
+                }
             }
         }
     }
     
     internal func smartCallback(_ value: Disks) {
+        self.dataLock.lock()
         value.forEach { (drive: drive) in
             if let smart = drive.smart {
                 self.smartValues[drive.uuid] = smart
             }
         }
+        let snapshot = self.smartValues
+        self.dataLock.unlock()
         
-        let views = self.diskViews
-        views.forEach { (v: DiskView) in
-            if let smart = self.smartValues[v.uuid] {
-                v.updateSMART(smart)
+        guard self.contentLoaded else { return }
+        DispatchQueue.main.async {
+            guard self.contentLoaded else { return }
+            let views = self.diskViews
+            views.forEach { (v: DiskView) in
+                if let smart = snapshot[v.uuid] {
+                    v.updateSMART(smart)
+                }
             }
         }
     }
@@ -381,8 +442,11 @@ internal class Popup: PopupWrapper {
     // MARK: - Settings
     
     public override func settings() -> NSView? {
+        self.dataLock.lock()
         self.settingsLoaded = true
-        if let capacity = self.capacity { self.updateSettings(capacity) }
+        let capacity = self.capacity
+        self.dataLock.unlock()
+        if let capacity { self.updateSettings(capacity) }
         let view = SettingsContainerView()
         
         view.addArrangedSubview(PreferencesSection([

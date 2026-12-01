@@ -19,7 +19,7 @@ internal class Popup: PopupWrapper {
     private let cache = PopupCache<[Clock_t]>()
     
     private var calendarView: CalendarView? = nil
-    private let clocksSeparator = SeparatorView(label: localizedString("Clocks"))
+    private lazy var clocksSeparator = SeparatorView(label: localizedString("Clocks"))
     private var calendarState: Bool = true
     private var weekNumbersState: Bool = false
     

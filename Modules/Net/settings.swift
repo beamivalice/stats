@@ -81,11 +81,13 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     public var connectivityHostCallback: ((_ newState: Bool) -> Void) = { _ in }
     public var setInterval: ((_ value: Int) -> Void) = {_ in }
     public var publicIPRefreshIntervalCallback: (() -> Void) = {}
+    public var readerTypeCallback: (() -> Void) = {}
+    public var textWidgetValueCallback: (() -> Void) = {}
     
     private let title: String
     private var section: PreferencesSection? = nil
     private var widgetThresholdSection: PreferencesSection? = nil
-    private let textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
+    private lazy var textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
     
     private var list: [Network_interface] = []
     
@@ -120,13 +122,6 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         super.init(frame: NSRect.zero)
         self.orientation = .vertical
         self.spacing = Constants.Settings.margin
-        
-        for interface in SCNetworkInterfaceCopyAll() as NSArray {
-            if  let bsdName = SCNetworkInterfaceGetBSDName(interface as! SCNetworkInterface),
-                let displayName = SCNetworkInterfaceGetLocalizedDisplayName(interface as! SCNetworkInterface) {
-                self.list.append(Network_interface(displayName: displayName as String, BSDName: bsdName as String))
-            }
-        }
     }
     
     required init?(coder: NSCoder) {
@@ -135,6 +130,15 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     
     public func load(widgets: [widget_t]) {
         self.subviews.forEach{ $0.removeFromSuperview() }
+        
+        if self.list.isEmpty {
+            for interface in SCNetworkInterfaceCopyAll() as NSArray {
+                if let bsdName = SCNetworkInterfaceGetBSDName(interface as! SCNetworkInterface),
+                   let displayName = SCNetworkInterfaceGetLocalizedDisplayName(interface as! SCNetworkInterface) {
+                    self.list.append(Network_interface(displayName: displayName as String, BSDName: bsdName as String))
+                }
+            }
+        }
         
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Number of top processes"), component: self.selectView(
@@ -305,6 +309,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         Store.shared.set(key: "\(self.title)_reader", value: key)
         self.section?.setRowVisibility(1, newState: self.readerType == "interface")
         NotificationCenter.default.post(name: .resetTotalNetworkUsage, object: nil, userInfo: nil)
+        self.readerTypeCallback()
     }
     @objc private func toggleUsageReset(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
@@ -348,6 +353,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
             } else if field.identifier == NSUserInterfaceItemIdentifier("text") {
                 self.textValue = field.stringValue
                 Store.shared.set(key: "\(self.title)_textWidgetValue", value: self.textValue)
+                self.textWidgetValueCallback()
             }
         }
     }

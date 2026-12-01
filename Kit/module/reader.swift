@@ -43,15 +43,25 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     public var log: NextLog {
         NextLog.shared.copy(category: "\(String(describing: self))")
     }
-    private let valueQueue = DispatchQueue(label: "eu.exelban.readerActiveQueue")
+    private let valueLock = NSLock()
     private var _value: T?
     public var value: T? {
-        get { self.valueQueue.sync { self._value } }
-        set { self.valueQueue.sync { self._value = newValue } }
+        get {
+            self.valueLock.lock()
+            defer { self.valueLock.unlock() }
+            return self._value
+        }
+        set {
+            self.valueLock.lock()
+            self._value = newValue
+            self.valueLock.unlock()
+        }
     }
+    private var _name: String = ""
     public var name: String {
-        String(NSStringFromClass(type(of: self)).split(separator: ".").last ?? "unknown")
+        self._name
     }
+    private var moduleKey: String = ""
     
     public var interval: Double? = nil
     public var defaultInterval: Int = 1
@@ -70,15 +80,22 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     private var locked: Bool = true
     private var initlizalized: Bool = false
     
-    private let activeQueue = DispatchQueue(label: "eu.exelban.readerActiveQueue")
+    private let activeLock = NSLock()
     private var _active: Bool = false
     public var active: Bool {
-        get { self.activeQueue.sync { self._active } }
-        set { self.activeQueue.sync { self._active = newValue } }
+        get {
+            self.activeLock.lock()
+            defer { self.activeLock.unlock() }
+            return self._active
+        }
+        set {
+            self.activeLock.lock()
+            self._active = newValue
+            self.activeLock.unlock()
+        }
     }
     
-    private var lastDBWrite: Date? = nil
-    private let historyQueue = DispatchQueue(label: "eu.exelban.readerHistoryQueue")
+    private let historyLock = NSLock()
     private var lastHistoryRead: (uptime: TimeInterval, date: Date)? = nil
     
     private var alignGeneration: UInt = 0
@@ -92,8 +109,10 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
         self.callbackHandler = callback
         
         super.init()
-        DB.shared.setup(T.self, "\(module.stringValue)@\(self.name)")
-        if let lastValue = DB.shared.findOne(T.self, key: "\(module.stringValue)@\(self.name)") {
+        self._name = String(NSStringFromClass(type(of: self)).split(separator: ".").last ?? "unknown")
+        self.moduleKey = "\(module.stringValue)@\(self._name)"
+        DB.shared.setup(T.self, self.moduleKey)
+        if let lastValue = DB.shared.findOne(T.self, key: self.moduleKey) {
             self.value = lastValue
             callback(lastValue)
         }
@@ -103,7 +122,9 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     }
     
     deinit {
-        DB.shared.insert(key: "\(self.module.stringValue)@\(self.name)", value: self.value)
+        if let value = self._value {
+            DB.shared.insert(key: self.moduleKey, value: value, force: true)
+        }
     }
     
     public func initStoreValues(title: String) {
@@ -113,19 +134,12 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     }
     
     public func callback(_ value: T?) {
-        let moduleKey = "\(self.module.stringValue)@\(self.name)"
         self.value = value
         if let value {
             self.recordHistory(value)
             self.callbackHandler(value)
-            SystemStats.shared.send(key: moduleKey, value: value)
-            if let ts = self.lastDBWrite, let interval = self.interval, Date().timeIntervalSince(ts) > interval * 10 {
-                DB.shared.insert(key: moduleKey, value: value)
-                self.lastDBWrite = Date()
-            } else if self.lastDBWrite == nil {
-                DB.shared.insert(key: moduleKey, value: value)
-                self.lastDBWrite = Date()
-            }
+            SystemStats.shared.send(key: self.moduleKey, value: value)
+            DB.shared.cache(key: self.moduleKey, value: value)
         }
     }
     
@@ -136,21 +150,21 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     private func recordHistory(_ value: T) {
         guard self.history, self.active else { return }
         
-        self.historyQueue.sync {
-            guard self.active else { return }
-            let now = ProcessInfo.processInfo.systemUptime
-            let date = Date()
-            let interval = self.interval ?? Double(self.defaultInterval)
-            let previous = self.lastHistoryRead
-            self.lastHistoryRead = (now, date)
-            guard let previous else { return }
-            
-            let elapsed = now - previous.uptime
-            guard elapsed > 0, elapsed <= interval * 3 else { return }
-            guard abs(date.timeIntervalSince(previous.date) - elapsed) < max(interval, 1) else { return }
-            
-            DB.shared.recordHistory(key: "\(self.module.stringValue)@\(self.name)", value: value, at: date, duration: elapsed)
-        }
+        self.historyLock.lock()
+        defer { self.historyLock.unlock() }
+        guard self.active else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let date = Date()
+        let interval = self.interval ?? Double(self.defaultInterval)
+        let previous = self.lastHistoryRead
+        self.lastHistoryRead = (now, date)
+        guard let previous else { return }
+        
+        let elapsed = now - previous.uptime
+        guard elapsed > 0, elapsed <= interval * 3 else { return }
+        guard abs(date.timeIntervalSince(previous.date) - elapsed) < max(interval, 1) else { return }
+        
+        DB.shared.recordHistory(key: self.moduleKey, value: value, at: date, duration: elapsed)
     }
     
     open func start() {
@@ -186,7 +200,9 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
             self.repeatTask?.pause()
         }
         self.active = false
-        self.historyQueue.sync { self.lastHistoryRead = nil }
+        self.historyLock.lock()
+        self.lastHistoryRead = nil
+        self.historyLock.unlock()
     }
     
     open func stop() {
@@ -197,7 +213,9 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
             self.initlizalized = false
         }
         self.active = false
-        self.historyQueue.sync { self.lastHistoryRead = nil }
+        self.historyLock.lock()
+        self.lastHistoryRead = nil
+        self.historyLock.unlock()
     }
     
     public func setInterval(_ value: Int) {
@@ -219,7 +237,7 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
     }
     
     public func save(_ value: T) {
-        DB.shared.insert(key: "\(self.module.stringValue)@\(self.name)", value: value, force: true)
+        DB.shared.insert(key: self.moduleKey, value: value, force: true)
     }
     
     private func delayToNextSecondBoundary() -> TimeInterval {

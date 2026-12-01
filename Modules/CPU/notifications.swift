@@ -92,7 +92,32 @@ class Notifications: NotificationsWrapper {
         self.sCoresLoad = Store.shared.int(key: "\(self.module)_notifications_sCoresLoad_value", defaultValue: self.sCoresLoad)
         self.pCoresLoadState = Store.shared.bool(key: "\(self.module)_notifications_pCoresLoad_state", defaultValue: self.pCoresLoadState)
         self.pCoresLoad = Store.shared.int(key: "\(self.module)_notifications_pCoresLoad_value", defaultValue: self.pCoresLoad)
-        
+    }
+    
+    internal static func hasConfiguredNotifications() -> Bool {
+        let m = ModuleType.CPU.stringValue
+        let keys = [
+            "\(m)_notifications_totalLoad_state",
+            "\(m)_notifications_systemLoad_state",
+            "\(m)_notifications_userLoad_state",
+            "\(m)_notifications_eCoresLoad_state",
+            "\(m)_notifications_sCoresLoad_state",
+            "\(m)_notifications_pCoresLoad_state"
+        ]
+        if keys.contains(where: { Store.shared.bool(key: $0, defaultValue: false) }) {
+            return true
+        }
+        let legacy = [
+            "\(m)_notifications_totalLoad",
+            "\(m)_notifications_systemLoad",
+            "\(m)_notifications_userLoad",
+            "\(m)_notifications_eCoresLoad",
+            "\(m)_notifications_pCoresLoad"
+        ]
+        return legacy.contains(where: { Store.shared.exist(key: $0) })
+    }
+    
+    public override func loadUI() {
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("Total load"), component: PreferencesSwitch(
                 action: self.toggleTotalLoad, state: self.totalLoadState,

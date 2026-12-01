@@ -413,11 +413,12 @@ internal class Popup: PopupWrapper {
     
     public func loadCallback(_ value: CPU_Load) {
         let date = Date()
+        self.chartHistory.append(DoubleValue(value.totalUsage, at: date))
         self.apply(value, to: self.loadCache, render: self.renderLoad)
-        DispatchQueue.main.async {
-            let sample = DoubleValue(value.totalUsage, at: date)
-            self.chartHistory.append(sample)
-            self.lineChart?.historyUpdated()
+        if self.contentLoaded {
+            DispatchQueue.main.async {
+                self.lineChart?.historyUpdated()
+            }
         }
     }
     
